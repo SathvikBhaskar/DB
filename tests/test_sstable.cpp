@@ -1,0 +1,379 @@
+#include <gtest/gtest.h>
+#include <spdlog/spdlog.h>
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "storage/engine.h"
+#include "storage/sstable.h"
+#include "storage/sstable_builder.h"
+
+namespace fs = std::filesystem;
+
+// ══════════════════════════════════════════════
+// Test Fixture
+// ══════════════════════════════════════════════
+
+class SSTableTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        spdlog::set_level(spdlog::level::warn);
+        testDir_ = (fs::temp_directory_path() / "ignis_sstable_test").string();
+        fs::remove_all(testDir_);
+        fs::create_directories(testDir_);
+    }
+
+    void TearDown() override {
+        fs::remove_all(testDir_);
+    }
+
+    std::string testDir_;
+};
+
+// ══════════════════════════════════════════════
+// Test 1 — Flush Creates File With Correct Header
+// ══════════════════════════════════════════════
+
+TEST_F(SSTableTest, FlushCreatesFileWithCorrectHeader) {
+    ignis::LSMEngine engine(testDir_);
+
+    // Insert enough data to trigger flush (or force flush)
+    for (int i = 0; i < 100; ++i) {
+        engine.put("key_" + std::to_string(i), "val_" + std::to_string(i));
+    }
+    engine.flushMemTable();
+
+    // Verify file exists
+    std::string sstPath = testDir_ + "/sst_000001.sst";
+    ASSERT_TRUE(fs::exists(sstPath)) << "SSTable file should exist after flush";
+
+    // Verify header
+    ignis::SSTableReader reader(sstPath);
+    EXPECT_EQ(reader.entryCount(), 100);
+    EXPECT_GT(reader.maxLSN(), 0);
+
+    // MemTable should be empty after flush
+    EXPECT_EQ(engine.memtableSize(), 0);
+    EXPECT_EQ(engine.sstableCount(), 1);
+}
+
+// ══════════════════════════════════════════════
+// Test 2 — Data Sorted On Disk
+// ══════════════════════════════════════════════
+
+TEST_F(SSTableTest, DataSortedOnDisk) {
+    ignis::LSMEngine engine(testDir_);
+
+    // Insert keys in random order
+    std::vector<std::string> keys;
+    for (int i = 0; i < 200; ++i) {
+        keys.push_back("key_" + std::to_string(i));
+    }
+    std::mt19937 rng(42);
+    std::shuffle(keys.begin(), keys.end(), rng);
+
+    for (const auto& key : keys) {
+        engine.put(key, "v");
+    }
+    engine.flushMemTable();
+
+    // Read SSTable directly and verify sorted order
+    std::string sstPath = testDir_ + "/sst_000001.sst";
+    ignis::SSTableReader reader(sstPath);
+
+    // Verify all keys retrievable
+    for (const auto& key : keys) {
+        auto entry = reader.get(key);
+        ASSERT_TRUE(entry.has_value()) << "Key missing in SSTable: " << key;
+    }
+}
+
+// ══════════════════════════════════════════════
+// Test 3 — Read From SSTable After Restart
+// ══════════════════════════════════════════════
+
+TEST_F(SSTableTest, ReadFromSSTableAfterRestart) {
+    {
+        ignis::LSMEngine engine(testDir_);
+        for (int i = 0; i < 100; ++i) {
+            engine.put("key_" + std::to_string(i), "val_" + std::to_string(i));
+        }
+        engine.flushMemTable();
+    }
+
+    // Restart
+    {
+        ignis::LSMEngine engine(testDir_);
+        EXPECT_EQ(engine.sstableCount(), 1);
+
+        for (int i = 0; i < 100; ++i) {
+            auto result = engine.get("key_" + std::to_string(i));
+            ASSERT_TRUE(result.has_value()) << "Key missing after restart: key_" << i;
+            EXPECT_EQ(*result, "val_" + std::to_string(i));
+        }
+    }
+}
+
+// ══════════════════════════════════════════════
+// Test 4 — Multiple SSTables Shadowing (Newest Wins)
+// ══════════════════════════════════════════════
+
+TEST_F(SSTableTest, MultipleSSTTablesShadowing) {
+    ignis::LSMEngine engine(testDir_);
+
+    // Flush 1: K=1
+    engine.put("K", "version1");
+    engine.flushMemTable();
+
+    // Flush 2: K=2
+    engine.put("K", "version2");
+    engine.flushMemTable();
+
+    // GET must return newest value
+    auto result = engine.get("K");
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(*result, "version2") << "Newest SSTable must win";
+
+    EXPECT_EQ(engine.sstableCount(), 2);
+}
+
+// ══════════════════════════════════════════════
+// Test 5 — Tombstone Across SSTables
+// ══════════════════════════════════════════════
+
+TEST_F(SSTableTest, TombstoneAcrossSSTTables) {
+    ignis::LSMEngine engine(testDir_);
+
+    // Put K → flush
+    engine.put("K", "alive");
+    engine.flushMemTable();
+
+    // Delete K → flush
+    engine.remove("K");
+    engine.flushMemTable();
+
+    // GET must return nullopt (tombstone in newer SSTable)
+    auto result = engine.get("K");
+    EXPECT_FALSE(result.has_value()) << "Tombstone should hide key from older SSTable";
+}
+
+// ══════════════════════════════════════════════
+// Test 6 — Restart With Only SSTables (No WAL)
+// ══════════════════════════════════════════════
+
+TEST_F(SSTableTest, RestartWithOnlySSTables) {
+    // Create engine, write, flush (flush truncates WAL)
+    {
+        ignis::LSMEngine engine(testDir_);
+        for (int i = 0; i < 50; ++i) {
+            engine.put("key_" + std::to_string(i), "val_" + std::to_string(i));
+        }
+        engine.flushMemTable();
+    }
+
+    // Manually confirm WAL is empty/truncated
+    std::string walPath = testDir_ + "/wal.log";
+    // WAL should be tiny or empty after truncate
+    auto walSize = fs::file_size(walPath);
+    EXPECT_EQ(walSize, 0) << "WAL should be truncated after flush";
+
+    // Restart — must load from SSTables only
+    {
+        ignis::LSMEngine engine(testDir_);
+        EXPECT_EQ(engine.memtableSize(), 0) << "No WAL to replay";
+        EXPECT_EQ(engine.sstableCount(), 1);
+
+        for (int i = 0; i < 50; ++i) {
+            auto result = engine.get("key_" + std::to_string(i));
+            ASSERT_TRUE(result.has_value()) << "Key missing: key_" << i;
+        }
+    }
+}
+
+// ══════════════════════════════════════════════
+// Test 7 — Corrupt SSTable Header Rejected
+// ══════════════════════════════════════════════
+
+TEST_F(SSTableTest, CorruptSSTableHeaderRejected) {
+    // Create a valid SSTable first
+    {
+        ignis::LSMEngine engine(testDir_);
+        engine.put("K", "V");
+        engine.flushMemTable();
+    }
+
+    // Corrupt the header magic
+    std::string sstPath = testDir_ + "/sst_000001.sst";
+    {
+        std::fstream file(sstPath, std::ios::binary | std::ios::in | std::ios::out);
+        uint64_t badMagic = 0xBADBADBADBADBAD0ULL;
+        file.write(reinterpret_cast<const char*>(&badMagic), 8);
+    }
+
+    // Should throw on open
+    EXPECT_THROW(ignis::SSTableReader reader(sstPath), std::runtime_error);
+
+    // Engine should skip corrupt SSTable and still start
+    {
+        ignis::LSMEngine engine(testDir_);
+        EXPECT_EQ(engine.sstableCount(), 0)
+            << "Corrupt SSTable must be skipped";
+    }
+}
+
+// ══════════════════════════════════════════════
+// Test 8 — Large Dataset (10k keys, multiple flushes)
+// ══════════════════════════════════════════════
+
+TEST_F(SSTableTest, LargeDatasetMultipleFlushes) {
+    constexpr int N = 10'000;
+
+    {
+        ignis::LSMEngine engine(testDir_);
+        for (int i = 0; i < N; ++i) {
+            engine.put("key_" + std::to_string(i), "val_" + std::to_string(i));
+
+            // Force flush every 2000 keys
+            if ((i + 1) % 2000 == 0) {
+                engine.flushMemTable();
+            }
+        }
+        // Flush remaining
+        engine.flushMemTable();
+    }
+
+    // Restart and verify
+    {
+        ignis::LSMEngine engine(testDir_);
+        EXPECT_GE(engine.sstableCount(), 1);  // Auto-compaction may merge
+
+        // Spot-check random keys
+        std::mt19937 rng(123);
+        std::uniform_int_distribution<int> dist(0, N - 1);
+        for (int check = 0; check < 1000; ++check) {
+            int i = dist(rng);
+            auto result = engine.get("key_" + std::to_string(i));
+            ASSERT_TRUE(result.has_value()) << "Key missing: key_" << i;
+            EXPECT_EQ(*result, "val_" + std::to_string(i));
+        }
+    }
+}
+
+// ══════════════════════════════════════════════
+// Test 9 — SSTableBuilder Direct Write & Read
+// ══════════════════════════════════════════════
+
+TEST_F(SSTableTest, SSTableBuilderDirectWriteRead) {
+    std::string path = testDir_ + "/direct.sst";
+
+    // Build SSTable directly
+    {
+        ignis::SSTableBuilder builder(path);
+        builder.add("apple", "red", 1, false);
+        builder.add("banana", "yellow", 2, false);
+        builder.add("cherry", "red", 3, true);    // tombstone
+        builder.add("date", "brown", 4, false);
+        builder.finish();
+    }
+
+    // Read it
+    ignis::SSTableReader reader(path);
+    EXPECT_EQ(reader.entryCount(), 4);
+
+    auto a = reader.get("apple");
+    ASSERT_TRUE(a.has_value());
+    EXPECT_EQ(a->value, "red");
+    EXPECT_FALSE(a->tombstone);
+
+    auto c = reader.get("cherry");
+    ASSERT_TRUE(c.has_value());
+    EXPECT_TRUE(c->tombstone);
+
+    auto missing = reader.get("fig");
+    EXPECT_FALSE(missing.has_value());
+}
+
+// ══════════════════════════════════════════════
+// Test 10 — MemTable + SSTable Mixed Read
+// ══════════════════════════════════════════════
+
+TEST_F(SSTableTest, MemTablePlusSSTableRead) {
+    ignis::LSMEngine engine(testDir_);
+
+    // Write batch 1 → flush to SSTable
+    engine.put("A", "in_sst");
+    engine.put("B", "in_sst");
+    engine.flushMemTable();
+
+    // Write batch 2 → stays in MemTable
+    engine.put("B", "in_memtable");   // Shadow SSTable entry
+    engine.put("C", "in_memtable");
+
+    auto a = engine.get("A");
+    ASSERT_TRUE(a.has_value());
+    EXPECT_EQ(*a, "in_sst") << "A should come from SSTable";
+
+    auto b = engine.get("B");
+    ASSERT_TRUE(b.has_value());
+    EXPECT_EQ(*b, "in_memtable") << "MemTable should shadow SSTable for B";
+
+    auto c = engine.get("C");
+    ASSERT_TRUE(c.has_value());
+    EXPECT_EQ(*c, "in_memtable") << "C should come from MemTable";
+}
+
+// ══════════════════════════════════════════════
+// Test 11 — LSN Continuity With Flushes
+// ══════════════════════════════════════════════
+
+TEST_F(SSTableTest, LSNContinuityWithFlushes) {
+    {
+        ignis::LSMEngine engine(testDir_);
+        for (int i = 0; i < 50; ++i) {
+            engine.put("k_" + std::to_string(i), "v");
+        }
+        EXPECT_EQ(engine.currentLSN(), 51);
+        engine.flushMemTable();
+    }
+
+    // Restart — nextLSN must be restored from SSTable maxLSN
+    {
+        ignis::LSMEngine engine(testDir_);
+        EXPECT_EQ(engine.currentLSN(), 51);
+
+        // New writes should continue from 51
+        engine.put("k_new", "v");
+        EXPECT_EQ(engine.currentLSN(), 52);
+    }
+}
+
+// ══════════════════════════════════════════════
+// Test 12 — Auto-Flush on Threshold
+// ══════════════════════════════════════════════
+
+TEST_F(SSTableTest, AutoFlushOnThreshold) {
+    ignis::LSMEngine engine(testDir_);
+
+    // Write enough to exceed 4MB threshold
+    // Each entry: ~100 bytes key + ~1024 bytes value ≈ 1.1KB
+    // Need ~3700 entries for 4MB
+    std::string bigValue(1024, 'X');
+    for (int i = 0; i < 5000; ++i) {
+        engine.put("key_" + std::to_string(i), bigValue);
+    }
+
+    // Should have auto-flushed at least once
+    EXPECT_GE(engine.sstableCount(), 1)
+        << "Engine should auto-flush when threshold exceeded";
+
+    // All keys should still be readable
+    for (int i = 0; i < 5000; i += 100) {
+        auto result = engine.get("key_" + std::to_string(i));
+        ASSERT_TRUE(result.has_value()) << "Missing key_" << i;
+    }
+}

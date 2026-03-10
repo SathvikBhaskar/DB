@@ -1,0 +1,40 @@
+# Build directories
+build/
+cmake-build-*/
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Compiled objects
+*.o
+*.a
+*.so
+*.dylib
+
+# Generated protobuf files
+*.pb.h
+*.pb.cc
+*.grpc.pb.h
+*.grpc.pb.cc
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Ignis Runtime / Test Files
+*.sst
+WAL_*
+MANIFEST
+ignis_sanity_test
+ignis_wal_test
+ignis_memtable_test
+ignis_engine_test
+ignis_sstable_test
+ignis_bloom_test
+ignis_manifest_test
+ignis_compaction_test
+/tests/ignis_*

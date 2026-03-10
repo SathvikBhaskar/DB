@@ -1,0 +1,122 @@
+#pragma once
+
+#include <atomic>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "storage/manifest.h"
+#include "storage/memtable.h"
+#include "storage/sstable.h"
+#include "wal/wal.h"
+
+namespace ignis {
+
+// ══════════════════════════════════════════════
+// LSMEngine — Single-Node Durable KV Engine
+// ══════════════════════════════════════════════
+//
+// Write ordering invariant (NEVER VIOLATED):
+//   WAL append → fsync → MemTable insert
+//
+// Read path:
+//   MemTable → SSTables (newest-first)
+//   Stop at first match. Tombstone → nullopt.
+//
+// Flush trigger:
+//   When MemTable exceeds MEMTABLE_FLUSH_THRESHOLD
+//
+// Compaction trigger:
+//   When L0 SSTable count exceeds L0_COMPACTION_THRESHOLD.
+//   Multi-way merge all L0 SSTables → one compacted SSTable.
+//   Eliminates duplicate versions and tombstones.
+//
+// Recovery:
+//   Replay MANIFEST → Load active SSTables → Replay WAL
+//   Clean stray files not in manifest.
+// ══════════════════════════════════════════════
+
+// 4MB default flush threshold
+static constexpr size_t MEMTABLE_FLUSH_THRESHOLD = 4 * 1024 * 1024;
+
+// Trigger L0 compaction when this many SSTables accumulate
+static constexpr size_t L0_COMPACTION_THRESHOLD = 4;
+
+class LSMEngine {
+public:
+    // Opens or creates engine at the given directory.
+    explicit LSMEngine(const std::string& dataDir);
+    ~LSMEngine();
+
+    // Non-copyable, non-movable
+    LSMEngine(const LSMEngine&) = delete;
+    LSMEngine& operator=(const LSMEngine&) = delete;
+
+    // ── Write Operations ──
+
+    // PUT: WAL append → fsync → MemTable insert → maybe flush
+    void put(std::string_view key, std::string_view value);
+
+    // DELETE: WAL append → fsync → MemTable tombstone → maybe flush
+    void remove(std::string_view key);
+
+    // ── Read Operations ──
+
+    // GET: MemTable → SSTables (newest-first)
+    [[nodiscard]] std::optional<std::string> get(std::string_view key) const;
+
+    // ── Flush & Compaction ──
+
+    // Force flush MemTable to a new SSTable.
+    void flushMemTable();
+
+    // Force L0 compaction — merges all SSTables into one.
+    void compactLevel0();
+
+    // ── Recovery ──
+
+    void recover();
+
+    // ── Stats ──
+
+    [[nodiscard]] uint64_t currentLSN() const { return nextLSN_.load(std::memory_order_relaxed); }
+    [[nodiscard]] size_t memtableSize() const { return memtable_.size(); }
+    [[nodiscard]] size_t sstableCount() const { return sstables_.size(); }
+
+private:
+    // Check if memtable should be flushed
+    void maybeFlush();
+
+    // Check if L0 compaction should run
+    void maybeCompact();
+
+    // Generate SSTable filename: sst_000001.sst, sst_000002.sst, ...
+    [[nodiscard]] std::string nextSSTablePath();
+
+    // Load SSTables: manifest replay (primary) or directory scan (fallback)
+    void loadSSTables();
+
+    // Fallback: scan directory for SSTables (legacy / first boot)
+    void loadSSTablesFromDirectory();
+
+    // Delete stray SSTable files not in the manifest active set
+    void cleanStrayFiles();
+
+    std::string dataDir_;
+    WAL wal_;
+    MemTable memtable_;
+    std::atomic<uint64_t> nextLSN_{1};
+
+    // Manifest — authoritative SSTable metadata
+    std::unique_ptr<Manifest> manifest_;
+
+    // SSTables ordered newest-first (highest maxLSN first)
+    std::vector<std::unique_ptr<SSTableReader>> sstables_;
+
+    // Generation counter for SSTable filenames
+    uint32_t nextSSTableGen_ = 1;
+};
+
+}  // namespace ignis

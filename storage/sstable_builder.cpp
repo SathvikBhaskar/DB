@@ -1,0 +1,156 @@
+#include "sstable_builder.h"
+
+#include <spdlog/spdlog.h>
+
+#include <cstring>
+#include <stdexcept>
+
+#include "storage/bloom.h"
+#include "storage/sstable.h"
+
+// POSIX
+#include <fcntl.h>
+#include <unistd.h>
+
+namespace ignis {
+
+// ══════════════════════════════════════════════
+// Helpers
+// ══════════════════════════════════════════════
+
+namespace {
+
+template <typename T>
+void writeLE(uint8_t* buf, T val) {
+    std::memcpy(buf, &val, sizeof(T));
+}
+
+void writeToFd(int fd, const void* data, size_t len) {
+    const uint8_t* ptr = static_cast<const uint8_t*>(data);
+    size_t written = 0;
+    while (written < len) {
+        ssize_t n = ::write(fd, ptr + written, len - written);
+        if (n <= 0) throw std::runtime_error("SSTableBuilder: write failed");
+        written += static_cast<size_t>(n);
+    }
+}
+
+}  // namespace
+
+// ══════════════════════════════════════════════
+// SSTableBuilder
+// ══════════════════════════════════════════════
+
+SSTableBuilder::SSTableBuilder(const std::string& path, uint64_t expectedEntries)
+    : path_(path), bloom_(expectedEntries > 0 ? expectedEntries : 1) {
+    fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd_ < 0) throw std::runtime_error("SSTableBuilder: cannot create file: " + path);
+
+    // Write placeholder header (v2: 40 bytes)
+    uint8_t zeros[kSSTableHeaderSize] = {};
+    writeToFd(fd_, zeros, kSSTableHeaderSize);
+    currentOffset_ = kSSTableHeaderSize;
+}
+
+SSTableBuilder::~SSTableBuilder() {
+    if (fd_ >= 0) ::close(fd_);
+}
+
+// ──────────────────────────────────────────────
+// Add Entry
+// ──────────────────────────────────────────────
+
+void SSTableBuilder::add(std::string_view key, std::string_view value,
+                          uint64_t lsn, bool tombstone) {
+    // Record offset for index
+    index_.push_back({std::string(key), currentOffset_});
+
+    // Add to bloom
+    bloom_.add(key);
+
+    // Serialize data entry
+    uint32_t keySize = static_cast<uint32_t>(key.size());
+    uint32_t valSize = static_cast<uint32_t>(value.size());
+
+    size_t entrySize = 4 + 4 + 8 + 1 + key.size() + value.size();
+    std::vector<uint8_t> buf(entrySize);
+    uint8_t* p = buf.data();
+
+    writeLE(p, keySize);                                      p += 4;
+    writeLE(p, valSize);                                      p += 4;
+    writeLE(p, lsn);                                          p += 8;
+    *p = tombstone ? 1 : 0;                                   p += 1;
+    std::memcpy(p, key.data(), key.size());                   p += key.size();
+    std::memcpy(p, value.data(), value.size());
+
+    writeToFd(fd_, buf.data(), buf.size());
+    currentOffset_ += entrySize;
+    ++entryCount_;
+}
+
+// ──────────────────────────────────────────────
+// Finish: write index → bloom → seek back → write header → fsync
+// ──────────────────────────────────────────────
+
+void SSTableBuilder::finish() {
+    if (finished_) return;
+    finished_ = true;
+
+    // ── Write Index Block ──
+    uint64_t indexOffset = currentOffset_;
+
+    for (const auto& idx : index_) {
+        uint32_t keySize = static_cast<uint32_t>(idx.key.size());
+        size_t entrySize = 4 + idx.key.size() + 8;
+        std::vector<uint8_t> buf(entrySize);
+        uint8_t* p = buf.data();
+
+        writeLE(p, keySize);                                   p += 4;
+        std::memcpy(p, idx.key.data(), idx.key.size());        p += idx.key.size();
+        writeLE(p, idx.offset);
+
+        writeToFd(fd_, buf.data(), buf.size());
+    }
+
+    // ── Write Bloom Block ──
+    uint64_t bloomOffset = indexOffset;
+    for (const auto& idx : index_) {
+        bloomOffset += 4 + idx.key.size() + 8;
+    }
+
+    {
+        // Write numBits (8B) then bit array
+        uint64_t numBits = bloom_.numBits();
+        uint8_t numBitsBuf[8];
+        writeLE(numBitsBuf, numBits);
+        writeToFd(fd_, numBitsBuf, 8);
+
+        const auto& bits = bloom_.bits();
+        writeToFd(fd_, bits.data(), bits.size());
+    }
+
+    // ── Seek back and overwrite header (v2: 40 bytes) ──
+    if (::lseek(fd_, 0, SEEK_SET) < 0) {
+        throw std::runtime_error("SSTableBuilder: lseek failed");
+    }
+
+    uint8_t header[kSSTableHeaderSize] = {};
+    uint8_t* h = header;
+
+    writeLE(h, kSSTableMagic);              h += 8;
+    writeLE(h, kSSTableVersion);            h += 4;
+    writeLE(h, entryCount_);               h += 8;
+    writeLE(h, indexOffset);               h += 8;
+    writeLE(h, bloomOffset);               h += 8;
+    writeLE<uint32_t>(h, 0);               // reserved
+
+    writeToFd(fd_, header, kSSTableHeaderSize);
+
+    // ── fsync ──
+    ::fsync(fd_);
+
+    spdlog::debug("SSTableBuilder: finished '{}' — {} entries, indexOffset={}, bloomOffset={}",
+                  path_, entryCount_, indexOffset, bloomOffset);
+}
+
+}  // namespace ignis
