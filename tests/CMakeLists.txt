@@ -51,3 +51,9 @@ add_executable(ignis_recovery_test test_recovery.cpp)
 target_include_directories(ignis_recovery_test PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(ignis_recovery_test PRIVATE ignis_storage GTest::GTest GTest::Main Threads::Threads spdlog::spdlog)
 add_test(NAME RecoveryTest COMMAND ignis_recovery_test)
+
+# Group commit tests
+add_executable(ignis_groupcommit_test test_groupcommit.cpp)
+target_include_directories(ignis_groupcommit_test PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(ignis_groupcommit_test PRIVATE ignis_storage GTest::GTest GTest::Main Threads::Threads spdlog::spdlog)
+add_test(NAME GroupCommitTest COMMAND ignis_groupcommit_test)

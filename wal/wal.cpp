@@ -3,6 +3,7 @@
 #include <spdlog/spdlog.h>
 
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <stdexcept>
 
@@ -115,28 +116,193 @@ uint64_t readU64(const std::vector<uint8_t>& buf, size_t offset) {
 // ══════════════════════════════════════════════
 
 WAL::WAL(const std::string& path) : path_(path), fd_(-1) {
-    // Open with O_CREAT | O_WRONLY | O_APPEND for writes.
-    // We also need O_RDWR for replay reads.
     fd_ = ::open(path.c_str(), O_CREAT | O_RDWR | O_APPEND, 0644);
     if (fd_ < 0) {
         throw std::runtime_error("WAL: failed to open file '" + path + "': " + std::strerror(errno));
     }
     spdlog::info("WAL: opened '{}' (fd={})", path, fd_);
+
+    // Start the group commit worker thread
+    worker_ = std::thread(&WAL::workerLoop, this);
+    spdlog::info("WAL: group commit worker started");
 }
 
 WAL::~WAL() {
+    // Signal worker to stop and wait for it to drain
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        stop_ = true;
+    }
+    cv_.notify_all();
+
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+
     if (fd_ >= 0) {
         ::close(fd_);
-        spdlog::info("WAL: closed '{}'", path_);
+        spdlog::info("WAL: closed '{}' (fsyncs={}, batches={}, records={})",
+                     path_, totalFsyncs_.load(), totalBatches_.load(), totalRecordsWritten_.load());
     }
 }
 
+// ══════════════════════════════════════════════
+// Group Commit: appendAsync
+// ══════════════════════════════════════════════
+
+void WAL::appendAsync(const LogRecord& rec, bool sync) {
+    auto op = std::make_shared<PendingOp>();
+    op->record = rec;
+
+    std::future<void> fut;
+    if (sync) {
+        fut = op->done.get_future();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        queue_.push_back(op);
+    }
+    cv_.notify_one();
+
+    if (sync) {
+        fut.wait();  // Block until batch fsync completes
+    }
+}
+
+// Convenience wrappers (backward-compatible, sync mode)
 void WAL::appendPut(uint64_t lsn, std::string_view key, std::string_view value) {
-    appendRecord(lsn, LogRecordType::PUT, key, value);
+    LogRecord rec;
+    rec.lsn = lsn;
+    rec.type = LogRecordType::PUT;
+    rec.key = std::string(key);
+    rec.value = std::string(value);
+    appendAsync(rec, true);
 }
 
 void WAL::appendDelete(uint64_t lsn, std::string_view key) {
-    appendRecord(lsn, LogRecordType::DELETE, key, "");
+    LogRecord rec;
+    rec.lsn = lsn;
+    rec.type = LogRecordType::DELETE;
+    rec.key = std::string(key);
+    rec.value.clear();
+    appendAsync(rec, true);
+}
+
+// ══════════════════════════════════════════════
+// Group Commit: Worker Thread Loop
+//
+// Collects a batch of pending ops, writes all records,
+// does a single fsync, then notifies all producers.
+// ══════════════════════════════════════════════
+
+void WAL::workerLoop() {
+    while (true) {
+        std::vector<std::shared_ptr<PendingOp>> batch;
+
+        // ── Phase 1: Collect batch with accumulation window ──
+        {
+            std::unique_lock<std::mutex> lock(mtx_);
+
+            // Wait until there's at least one item
+            cv_.wait(lock, [this] {
+                return !queue_.empty() || stop_;
+            });
+
+            if (stop_ && queue_.empty()) {
+                break;
+            }
+
+            // Drain whatever is currently in the queue
+            while (!queue_.empty() && batch.size() < WAL_MAX_BATCH) {
+                batch.push_back(std::move(queue_.front()));
+                queue_.pop_front();
+            }
+
+            // ── Accumulation window ──
+            // If batch is small, wait briefly for more items to arrive.
+            // This is the key to high throughput: concurrent producers
+            // will enqueue during this window, amortizing the fsync cost.
+            if (batch.size() < WAL_MAX_BATCH) {
+                auto deadline = std::chrono::steady_clock::now() +
+                                std::chrono::milliseconds(1);
+
+                while (batch.size() < WAL_MAX_BATCH) {
+                    auto status = cv_.wait_until(lock, deadline, [this] {
+                        return !queue_.empty() || stop_;
+                    });
+
+                    // Drain new arrivals
+                    while (!queue_.empty() && batch.size() < WAL_MAX_BATCH) {
+                        batch.push_back(std::move(queue_.front()));
+                        queue_.pop_front();
+                    }
+
+                    if (!status) break;  // Timeout — flush what we have
+                    if (stop_) break;
+                }
+            }
+        }
+
+        if (batch.empty()) {
+            continue;
+        }
+
+        // ── Phase 2: Write all records (no fsync yet) ──
+        for (const auto& op : batch) {
+            writeRecord(op->record);
+        }
+
+        // ── Phase 3: Single fsync for entire batch ──
+        if (::fsync(fd_) != 0) {
+            // Fatal: fsync failure means we can't guarantee durability
+            spdlog::error("WAL: fsync failed in worker: {}", std::strerror(errno));
+            // Still notify all waiters to avoid deadlock, but they'll get the error
+            for (auto& op : batch) {
+                try {
+                    op->done.set_exception(std::make_exception_ptr(
+                        std::runtime_error("WAL: fsync failed")));
+                } catch (...) {
+                    // promise may have no associated future (async mode)
+                }
+            }
+            continue;
+        }
+
+        // ── Phase 4: Notify all producers ──
+        for (auto& op : batch) {
+            try {
+                op->done.set_value();
+            } catch (const std::future_error&) {
+                // Async mode: no future was obtained, promise abandoned — safe to ignore
+            }
+        }
+
+        // ── Stats ──
+        totalFsyncs_.fetch_add(1, std::memory_order_relaxed);
+        totalBatches_.fetch_add(1, std::memory_order_relaxed);
+        totalRecordsWritten_.fetch_add(batch.size(), std::memory_order_relaxed);
+
+        spdlog::debug("WAL: batch committed — {} records, 1 fsync", batch.size());
+    }
+
+    spdlog::info("WAL: worker thread exiting");
+}
+
+// ══════════════════════════════════════════════
+// Write a single record to fd_ (NO fsync)
+// ══════════════════════════════════════════════
+
+void WAL::writeRecord(const LogRecord& rec) {
+    auto buf = serializeRecord(rec.lsn, rec.type, rec.key, rec.value);
+
+    ssize_t written = ::write(fd_, buf.data(), buf.size());
+    if (written < 0 || static_cast<size_t>(written) != buf.size()) {
+        throw std::runtime_error("WAL: write failed: " + std::string(std::strerror(errno)));
+    }
+
+    spdlog::debug("WAL: wrote LSN={} type={} key='{}' ({} bytes)", rec.lsn,
+                  static_cast<int>(rec.type), rec.key, buf.size());
 }
 
 void WAL::flush() {
@@ -146,10 +312,31 @@ void WAL::flush() {
 }
 
 void WAL::truncate() {
+    // Drain any pending ops first — we must ensure all queued writes are flushed
+    // before truncating. We do this by enqueuing a sync marker and waiting.
+    {
+        LogRecord marker;
+        marker.lsn = 0;
+        marker.type = LogRecordType::PUT;
+        marker.key = "";
+        marker.value = "";
+        // We don't actually write a marker — we just drain by waiting
+        // for queue to empty. Use a condition approach instead.
+    }
+
+    // Simpler: wait for queue to drain
+    while (true) {
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (queue_.empty()) break;
+        }
+        std::this_thread::yield();
+    }
+
+    // Now truncate
     if (::ftruncate(fd_, 0) != 0) {
         throw std::runtime_error("WAL: truncate failed: " + std::string(std::strerror(errno)));
     }
-    // Reset the file offset to 0
     if (::lseek(fd_, 0, SEEK_SET) != 0) {
         throw std::runtime_error("WAL: lseek after truncate failed: " + std::string(std::strerror(errno)));
     }
@@ -165,53 +352,22 @@ size_t WAL::fileSize() const {
 }
 
 // ──────────────────────────────────────────────
-// Write Path
+// Serialization
 // ──────────────────────────────────────────────
-
-void WAL::appendRecord(uint64_t lsn, LogRecordType type, std::string_view key,
-                        std::string_view value) {
-    auto buf = serializeRecord(lsn, type, key, value);
-
-    // Single write call — atomic up to PIPE_BUF on Linux (4096 bytes).
-    // For records larger than PIPE_BUF, O_APPEND still guarantees
-    // that the write starts at EOF, but the write itself may not be
-    // atomic. This is acceptable because we have CRC protection.
-    ssize_t written = ::write(fd_, buf.data(), buf.size());
-    if (written < 0 || static_cast<size_t>(written) != buf.size()) {
-        throw std::runtime_error("WAL: write failed: " + std::string(std::strerror(errno)));
-    }
-
-    // Immediate fsync (durability before acknowledgement)
-    flush();
-
-    spdlog::debug("WAL: appended LSN={} type={} key='{}' ({} bytes)", lsn,
-                  static_cast<int>(type), key, buf.size());
-}
 
 std::vector<uint8_t> WAL::serializeRecord(uint64_t lsn, LogRecordType type,
                                            std::string_view key, std::string_view value) {
     std::vector<uint8_t> buf;
-    // Reserve estimated size: header(21) + key + value + crc(4)
     buf.reserve(kWALHeaderSize + key.size() + value.size() + kWALCRCSize);
 
-    // Magic
     writeU32(buf, kWALMagic);
-
-    // LSN
     writeU64(buf, lsn);
-
-    // Type
     writeU8(buf, static_cast<uint8_t>(type));
-
-    // Key size + value size
     writeU32(buf, static_cast<uint32_t>(key.size()));
     writeU32(buf, static_cast<uint32_t>(value.size()));
-
-    // Key bytes + value bytes
     writeBytes(buf, key);
     writeBytes(buf, value);
 
-    // CRC32 over everything written so far
     uint32_t crc = CRC32::compute(buf.data(), buf.size());
     writeU32(buf, crc);
 
@@ -223,9 +379,6 @@ std::vector<uint8_t> WAL::serializeRecord(uint64_t lsn, LogRecordType type,
 // ──────────────────────────────────────────────
 
 size_t WAL::replay(const std::function<void(const LogRecord&)>& callback) {
-    // Read entire file into memory for replay.
-    // (For a real production system, you'd stream-read, but this is
-    //  correct and safe for the dataset sizes we target.)
     size_t fsize = fileSize();
     if (fsize == 0) {
         spdlog::info("WAL: replay — file is empty, nothing to replay");
@@ -234,7 +387,6 @@ size_t WAL::replay(const std::function<void(const LogRecord&)>& callback) {
 
     std::vector<uint8_t> data(fsize);
 
-    // Read from the beginning
     ssize_t bytesRead = ::pread(fd_, data.data(), fsize, 0);
     if (bytesRead < 0) {
         throw std::runtime_error("WAL: pread failed: " + std::string(std::strerror(errno)));
@@ -247,9 +399,6 @@ size_t WAL::replay(const std::function<void(const LogRecord&)>& callback) {
     while (offset < data.size()) {
         LogRecord record{};
         if (!deserializeRecord(data, offset, record)) {
-            // Corrupted or incomplete record — stop here.
-            // This handles crash truncation: we simply ignore the
-            // partial tail and preserve all valid records before it.
             spdlog::warn("WAL: replay — stopping at offset {} (corrupted/incomplete record), "
                          "{} valid records recovered",
                          offset, count);
@@ -266,12 +415,10 @@ size_t WAL::replay(const std::function<void(const LogRecord&)>& callback) {
 bool WAL::deserializeRecord(const std::vector<uint8_t>& data, size_t& offset, LogRecord& record) {
     const size_t startOffset = offset;
 
-    // Check: enough bytes for the fixed header?
     if (offset + kWALHeaderSize > data.size()) {
-        return false;  // Incomplete header
+        return false;
     }
 
-    // Read magic
     uint32_t magic = readU32(data, offset);
     if (magic != kWALMagic) {
         spdlog::warn("WAL: bad magic 0x{:08X} at offset {}", magic, offset);
@@ -279,11 +426,9 @@ bool WAL::deserializeRecord(const std::vector<uint8_t>& data, size_t& offset, Lo
     }
     offset += 4;
 
-    // Read LSN
     record.lsn = readU64(data, offset);
     offset += 8;
 
-    // Read type
     uint8_t rawType = data[offset];
     if (rawType != static_cast<uint8_t>(LogRecordType::PUT) &&
         rawType != static_cast<uint8_t>(LogRecordType::DELETE)) {
@@ -293,33 +438,28 @@ bool WAL::deserializeRecord(const std::vector<uint8_t>& data, size_t& offset, Lo
     record.type = static_cast<LogRecordType>(rawType);
     offset += 1;
 
-    // Read key size and value size
     uint32_t keySize = readU32(data, offset);
     offset += 4;
     uint32_t valSize = readU32(data, offset);
     offset += 4;
 
-    // Sanity check sizes (prevent absurd allocations from corrupt data)
-    static constexpr uint32_t kMaxKeySize = 64 * 1024;       // 64 KB
-    static constexpr uint32_t kMaxValSize = 64 * 1024 * 1024; // 64 MB
+    static constexpr uint32_t kMaxKeySize = 64 * 1024;
+    static constexpr uint32_t kMaxValSize = 64 * 1024 * 1024;
     if (keySize > kMaxKeySize || valSize > kMaxValSize) {
         spdlog::warn("WAL: suspicious sizes key={} val={} at offset {}", keySize, valSize,
                      startOffset);
         return false;
     }
 
-    // Check: enough bytes for key + value + CRC?
     size_t recordDataSize = static_cast<size_t>(keySize) + static_cast<size_t>(valSize);
     if (offset + recordDataSize + kWALCRCSize > data.size()) {
-        offset = startOffset;  // Reset — incomplete record
+        offset = startOffset;
         return false;
     }
 
-    // Read key
     record.key.assign(reinterpret_cast<const char*>(data.data() + offset), keySize);
     offset += keySize;
 
-    // Read value
     if (valSize > 0) {
         record.value.assign(reinterpret_cast<const char*>(data.data() + offset), valSize);
     } else {
@@ -327,21 +467,19 @@ bool WAL::deserializeRecord(const std::vector<uint8_t>& data, size_t& offset, Lo
     }
     offset += valSize;
 
-    // Read stored CRC
     uint32_t storedCRC = readU32(data, offset);
 
-    // Compute CRC over everything from startOffset to just before the CRC field
     size_t crcDataLen = offset - startOffset;
     uint32_t computedCRC = CRC32::compute(data.data() + startOffset, crcDataLen);
 
     if (storedCRC != computedCRC) {
         spdlog::warn("WAL: CRC mismatch at offset {} (stored=0x{:08X}, computed=0x{:08X})",
                      startOffset, storedCRC, computedCRC);
-        offset = startOffset;  // Reset — corrupted record
+        offset = startOffset;
         return false;
     }
 
-    offset += kWALCRCSize;  // Advance past CRC
+    offset += kWALCRCSize;
     return true;
 }
 

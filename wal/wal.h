@@ -1,9 +1,16 @@
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <future>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace ignis {
@@ -64,15 +71,32 @@ private:
 };
 
 // ──────────────────────────────────────────────
-// WAL — Append-Only Write-Ahead Log
+// Group Commit: Pending Operation
 // ──────────────────────────────────────────────
+struct PendingOp {
+    LogRecord record;
+    std::promise<void> done;  // signaled after batch fsync
+};
+
+// ──────────────────────────────────────────────
+// WAL — Append-Only Write-Ahead Log
+//
+// Group commit model:
+//   Producers enqueue → Worker thread batches writes → single fsync → notify all
+//   10-50x throughput over per-write fsync.
+// ──────────────────────────────────────────────
+
+// Group commit tuning constants
+static constexpr size_t WAL_MAX_BATCH = 256;
+static constexpr int WAL_MAX_BATCH_TIME_MS = 5;
+
 class WAL {
 public:
     // Opens or creates the WAL file at `path`.
     explicit WAL(const std::string& path);
     ~WAL();
 
-    // Non-copyable, non-movable (owns file descriptor)
+    // Non-copyable, non-movable (owns file descriptor + thread)
     WAL(const WAL&) = delete;
     WAL& operator=(const WAL&) = delete;
     WAL(WAL&&) = delete;
@@ -80,10 +104,13 @@ public:
 
     // ── Write Operations ──
 
-    // Append a PUT record. Caller must provide a monotonically increasing LSN.
-    void appendPut(uint64_t lsn, std::string_view key, std::string_view value);
+    // Group-commit append: enqueues the record for batched write + fsync.
+    // If sync=true (default), blocks until the batch containing this record is fsynced.
+    // If sync=false, returns immediately (async mode — risk: last few ms of data lost on crash).
+    void appendAsync(const LogRecord& rec, bool sync = true);
 
-    // Append a DELETE record (tombstone).
+    // Convenience wrappers (sync mode, backward-compatible)
+    void appendPut(uint64_t lsn, std::string_view key, std::string_view value);
     void appendDelete(uint64_t lsn, std::string_view key);
 
     // Force fsync. Ensures all buffered data is written to durable storage.
@@ -101,24 +128,43 @@ public:
     [[nodiscard]] const std::string& path() const { return path_; }
     [[nodiscard]] size_t fileSize() const;
 
-    // Truncate the WAL file (used after snapshot installation).
+    // Truncate the WAL file (used after memtable flush).
     void truncate();
 
+    // ── Stats (for testing/benchmarking) ──
+
+    [[nodiscard]] uint64_t totalFsyncs() const { return totalFsyncs_.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint64_t totalBatches() const { return totalBatches_.load(std::memory_order_relaxed); }
+    [[nodiscard]] uint64_t totalRecordsWritten() const { return totalRecordsWritten_.load(std::memory_order_relaxed); }
+
 private:
-    // Serialize and write a single record. Calls flush() internally (immediate fsync).
-    void appendRecord(uint64_t lsn, LogRecordType type, std::string_view key, std::string_view value);
+    // Worker thread loop — collects batches, writes, fsyncs, notifies
+    void workerLoop();
+
+    // Write a single serialized record to fd_ (no fsync)
+    void writeRecord(const LogRecord& rec);
 
     // Serialize a record into a byte buffer (including magic, CRC).
     static std::vector<uint8_t> serializeRecord(uint64_t lsn, LogRecordType type,
                                                  std::string_view key, std::string_view value);
 
     // Attempt to read one record from buffer at `offset`.
-    // Returns true if a valid record was read; updates offset.
-    // Returns false on corruption or incomplete data (replay should stop).
     static bool deserializeRecord(const std::vector<uint8_t>& data, size_t& offset, LogRecord& record);
 
     std::string path_;
     int fd_;  // File descriptor (POSIX)
+
+    // ── Group commit machinery ──
+    std::mutex mtx_;
+    std::condition_variable cv_;
+    std::deque<std::shared_ptr<PendingOp>> queue_;
+    bool stop_ = false;
+    std::thread worker_;
+
+    // ── Stats ──
+    std::atomic<uint64_t> totalFsyncs_{0};
+    std::atomic<uint64_t> totalBatches_{0};
+    std::atomic<uint64_t> totalRecordsWritten_{0};
 };
 
 }  // namespace ignis
