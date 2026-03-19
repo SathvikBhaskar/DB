@@ -45,3 +45,9 @@ add_executable(ignis_compaction_test test_compaction.cpp)
 target_include_directories(ignis_compaction_test PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(ignis_compaction_test PRIVATE ignis_storage GTest::GTest GTest::Main Threads::Threads spdlog::spdlog)
 add_test(NAME CompactionTest COMMAND ignis_compaction_test)
+
+# Recovery stress tests
+add_executable(ignis_recovery_test test_recovery.cpp)
+target_include_directories(ignis_recovery_test PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(ignis_recovery_test PRIVATE ignis_storage GTest::GTest GTest::Main Threads::Threads spdlog::spdlog)
+add_test(NAME RecoveryTest COMMAND ignis_recovery_test)
