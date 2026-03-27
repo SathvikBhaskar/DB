@@ -115,12 +115,13 @@ uint64_t readU64(const std::vector<uint8_t>& buf, size_t offset) {
 // WAL Implementation
 // ══════════════════════════════════════════════
 
-WAL::WAL(const std::string& path) : path_(path), fd_(-1) {
+WAL::WAL(const std::string& path, int batchWindowMs)
+    : path_(path), fd_(-1), batchWindowMs_(batchWindowMs) {
     fd_ = ::open(path.c_str(), O_CREAT | O_RDWR | O_APPEND, 0644);
     if (fd_ < 0) {
         throw std::runtime_error("WAL: failed to open file '" + path + "': " + std::strerror(errno));
     }
-    spdlog::info("WAL: opened '{}' (fd={})", path, fd_);
+    spdlog::info("WAL: opened '{}' (fd={}, batchWindow={}ms)", path, fd_, batchWindowMs_);
 
     // Start the group commit worker thread
     worker_ = std::thread(&WAL::workerLoop, this);
@@ -225,7 +226,7 @@ void WAL::workerLoop() {
             // will enqueue during this window, amortizing the fsync cost.
             if (batch.size() < WAL_MAX_BATCH) {
                 auto deadline = std::chrono::steady_clock::now() +
-                                std::chrono::milliseconds(1);
+                                std::chrono::milliseconds(batchWindowMs_);
 
                 while (batch.size() < WAL_MAX_BATCH) {
                     auto status = cv_.wait_until(lock, deadline, [this] {

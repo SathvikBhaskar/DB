@@ -57,3 +57,9 @@ add_executable(ignis_groupcommit_test test_groupcommit.cpp)
 target_include_directories(ignis_groupcommit_test PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(ignis_groupcommit_test PRIVATE ignis_storage GTest::GTest GTest::Main Threads::Threads spdlog::spdlog)
 add_test(NAME GroupCommitTest COMMAND ignis_groupcommit_test)
+
+# Optimization benchmarks
+add_executable(ignis_optimize_test test_optimize.cpp)
+target_include_directories(ignis_optimize_test PRIVATE ${CMAKE_SOURCE_DIR})
+target_link_libraries(ignis_optimize_test PRIVATE ignis_storage GTest::GTest GTest::Main Threads::Threads spdlog::spdlog)
+add_test(NAME OptimizeTest COMMAND ignis_optimize_test)

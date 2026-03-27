@@ -86,14 +86,15 @@ struct PendingOp {
 //   10-50x throughput over per-write fsync.
 // ──────────────────────────────────────────────
 
-// Group commit tuning constants
+// Group commit tuning defaults
 static constexpr size_t WAL_MAX_BATCH = 256;
-static constexpr int WAL_MAX_BATCH_TIME_MS = 5;
+static constexpr int WAL_DEFAULT_BATCH_WINDOW_MS = 1;
 
 class WAL {
 public:
     // Opens or creates the WAL file at `path`.
-    explicit WAL(const std::string& path);
+    // batchWindowMs: accumulation window for group commit (higher = more batching, higher latency)
+    explicit WAL(const std::string& path, int batchWindowMs = WAL_DEFAULT_BATCH_WINDOW_MS);
     ~WAL();
 
     // Non-copyable, non-movable (owns file descriptor + thread)
@@ -153,6 +154,7 @@ private:
 
     std::string path_;
     int fd_;  // File descriptor (POSIX)
+    int batchWindowMs_;  // Accumulation window for group commit
 
     // ── Group commit machinery ──
     std::mutex mtx_;

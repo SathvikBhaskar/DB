@@ -47,7 +47,8 @@ static constexpr size_t L0_COMPACTION_THRESHOLD = 4;
 class LSMEngine {
 public:
     // Opens or creates engine at the given directory.
-    explicit LSMEngine(const std::string& dataDir);
+    // batchWindowMs: WAL group commit accumulation window (higher = more batching)
+    explicit LSMEngine(const std::string& dataDir, int batchWindowMs = WAL_DEFAULT_BATCH_WINDOW_MS);
     ~LSMEngine();
 
     // Non-copyable, non-movable
@@ -57,10 +58,11 @@ public:
     // ── Write Operations ──
 
     // PUT: WAL append → fsync → MemTable insert → maybe flush
-    void put(std::string_view key, std::string_view value);
+    // If sync=false, WAL append is async (higher throughput, risk of last-ms data loss)
+    void put(std::string_view key, std::string_view value, bool sync = true);
 
     // DELETE: WAL append → fsync → MemTable tombstone → maybe flush
-    void remove(std::string_view key);
+    void remove(std::string_view key, bool sync = true);
 
     // ── Read Operations ──
 

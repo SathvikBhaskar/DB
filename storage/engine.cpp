@@ -18,9 +18,9 @@ namespace ignis {
 // Construction / Destruction
 // ══════════════════════════════════════════════
 
-LSMEngine::LSMEngine(const std::string& dataDir)
+LSMEngine::LSMEngine(const std::string& dataDir, int batchWindowMs)
     : dataDir_(dataDir),
-      wal_(dataDir + "/wal.log"),
+      wal_(dataDir + "/wal.log", batchWindowMs),
       memtable_(),
       nextLSN_(1) {
     // Ensure data directory exists
@@ -45,19 +45,35 @@ LSMEngine::~LSMEngine() {
 }
 
 // ══════════════════════════════════════════════
-// Write Path (STRICT ORDER: WAL → fsync → MemTable → maybe flush)
+// Write Path
+//   sync=true:  WAL append → wait for fsync → MemTable insert → maybe flush
+//   sync=false: WAL enqueue (no wait) → MemTable insert → maybe flush
 // ══════════════════════════════════════════════
 
-void LSMEngine::put(std::string_view key, std::string_view value) {
+void LSMEngine::put(std::string_view key, std::string_view value, bool sync) {
     uint64_t lsn = nextLSN_.fetch_add(1, std::memory_order_relaxed);
-    wal_.appendPut(lsn, key, value);
+
+    LogRecord rec;
+    rec.lsn = lsn;
+    rec.type = LogRecordType::PUT;
+    rec.key = std::string(key);
+    rec.value = std::string(value);
+    wal_.appendAsync(rec, sync);
+
     memtable_.put(key, value, lsn);
     maybeFlush();
 }
 
-void LSMEngine::remove(std::string_view key) {
+void LSMEngine::remove(std::string_view key, bool sync) {
     uint64_t lsn = nextLSN_.fetch_add(1, std::memory_order_relaxed);
-    wal_.appendDelete(lsn, key);
+
+    LogRecord rec;
+    rec.lsn = lsn;
+    rec.type = LogRecordType::DELETE;
+    rec.key = std::string(key);
+    rec.value.clear();
+    wal_.appendAsync(rec, sync);
+
     memtable_.remove(key, lsn);
     maybeFlush();
 }
