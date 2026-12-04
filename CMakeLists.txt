@@ -29,10 +29,6 @@ find_package(Threads REQUIRED)
 # ──────────────────────────────────────────────
 # Dependencies
 # ──────────────────────────────────────────────
-find_package(Protobuf REQUIRED)
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(GRPC REQUIRED grpc++ grpc)
-
 find_package(spdlog REQUIRED)
 find_package(fmt REQUIRED)
 
@@ -40,17 +36,9 @@ find_package(fmt REQUIRED)
 enable_testing()
 find_package(GTest REQUIRED)
 
-# Google Benchmark
-find_package(benchmark REQUIRED)
-
 # ──────────────────────────────────────────────
 # Sub-directories
 # ──────────────────────────────────────────────
 add_subdirectory(wal)
 add_subdirectory(storage)
-add_subdirectory(raft)
-add_subdirectory(rpc)
-add_subdirectory(server)
-add_subdirectory(client)
 add_subdirectory(tests)
-add_subdirectory(benchmark)

@@ -45,6 +45,15 @@ protected:
 // Test 1 — Basic Durability (100 keys survive restart)
 // ══════════════════════════════════════════════
 
+TEST_F(EngineTest, CreatesMissingDataDirectory) {
+    const auto path = fs::path(testDir_) / "new" / "store";
+    ignis::LSMEngine engine(path.string());
+    engine.put("key", "value");
+    const auto value = engine.get("key");
+    ASSERT_TRUE(value.has_value());
+    EXPECT_EQ(*value, "value");
+}
+
 TEST_F(EngineTest, BasicDurability100Keys) {
     // Write phase
     {

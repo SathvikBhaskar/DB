@@ -14,18 +14,22 @@ namespace fs = std::filesystem;
 
 namespace ignis {
 
+namespace {
+std::string prepareDataDirectory(const std::string& path) {
+    fs::create_directories(path);
+    return path;
+}
+}  // namespace
+
 // ══════════════════════════════════════════════
 // Construction / Destruction
 // ══════════════════════════════════════════════
 
 LSMEngine::LSMEngine(const std::string& dataDir, int batchWindowMs)
-    : dataDir_(dataDir),
-      wal_(dataDir + "/wal.log", batchWindowMs),
+    : dataDir_(prepareDataDirectory(dataDir)),
+      wal_(dataDir_ + "/wal.log", batchWindowMs),
       memtable_(),
       nextLSN_(1) {
-    // Ensure data directory exists
-    fs::create_directories(dataDir);
-
     // Step 1: Load SSTables (manifest-first, directory-scan fallback)
     loadSSTables();
 
