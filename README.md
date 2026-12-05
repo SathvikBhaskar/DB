@@ -10,6 +10,12 @@ interrupted.
 
 [Run the demo](#run-the-demo) · [Read the architecture](docs/architecture.md) · [Linux CI](https://github.com/SathvikBhaskar/DB/actions/workflows/linux.yml)
 
+## Browser playground
+
+[Run or deploy the Ignis Playground](playground/README.md) to try Put, Get,
+Delete, and Flush through a web UI backed by the real C++ engine. The guided
+walkthrough shows what survives reopening.
+
 ## Run the demo
 
 Build on Linux or WSL using a C++20 compiler and CMake 3.20 or later. For a WSL

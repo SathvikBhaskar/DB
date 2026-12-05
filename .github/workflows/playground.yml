@@ -1,0 +1,28 @@
+name: Playground build and smoke tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  playground:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build the deployment image
+        run: docker build --tag ignis-playground:test .
+      - name: Start the service on a non-default port
+        run: docker run --detach --name ignis-preview --env PORT=10000 --publish 127.0.0.1:18080:10000 ignis-playground:test
+      - name: Exercise the real engine over HTTP
+        env:
+          IGNIS_PLAYGROUND_URL: http://127.0.0.1:18080
+        run: |
+          curl --fail --silent --show-error --retry 15 --retry-connrefused "${IGNIS_PLAYGROUND_URL}/healthz"
+          python3 playground/smoke_test.py -v
+      - name: Print server logs on failure
+        if: failure()
+        run: docker logs ignis-preview || true

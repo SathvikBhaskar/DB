@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="Try Ignis, an embedded C++20 key-value storage engine.">
+  <title>Ignis Playground</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="site-header">
+      <a class="brand" href="/" aria-label="Ignis Playground home"><span class="mark">i.</span> IGNIS / LAB</a>
+      <a href="https://github.com/SathvikBhaskar/DB">Source on GitHub ↗</a>
+    </header>
+    <section class="hero">
+      <p class="tag">C++20 <span>/</span> LSM STORAGE ENGINE</p>
+      <h1>Ignis Playground</h1>
+      <p>Write a value. Close the engine. See what survives.</p>
+    </section>
+    <div class="columns">
+      <section class="panel" aria-labelledby="console-title">
+        <div class="section-heading"><span>01</span><h2 id="console-title">Key-value console</h2></div>
+        <p>Each command starts a fresh Ignis process and reopens the same temporary database.</p>
+        <form id="commands">
+          <div class="fields">
+            <label>Key <input name="key" maxlength="64" value="planet" autocomplete="off" spellcheck="false"></label>
+            <label>Value <input name="value" maxlength="256" value="Saturn" autocomplete="off" spellcheck="false"></label>
+          </div>
+          <div class="buttons">
+            <button type="submit" name="op" value="put" class="primary">Put</button>
+            <button type="submit" name="op" value="get">Get</button>
+            <button type="submit" name="op" value="delete">Delete</button>
+            <button type="submit" name="op" value="flush">Flush</button>
+          </div>
+        </form>
+        <div id="console-output" class="terminal" role="status" aria-live="polite">Ready. Try <strong>Put</strong>, then <strong>Get</strong>.</div>
+        <p class="small">Flush writes the current in-memory table to disk. Use sample data only.</p>
+      </section>
+      <section class="panel" aria-labelledby="recovery-title">
+        <div class="section-heading"><span>02</span><h2 id="recovery-title">Recovery walkthrough</h2></div>
+        <p>Watch a write, an overwrite, and a deletion survive separate reopen calls. This uses a separate database and leaves your keys alone.</p>
+        <button type="button" id="run-recovery" class="primary">Run recovery demo</button>
+        <div id="recovery-status" role="status" aria-live="polite"></div>
+        <ol id="recovery-steps" aria-label="Recovery results"></ol>
+      </section>
+    </div>
+    <footer>
+      <div class="session">
+        <span id="session-info" aria-live="polite">Sessions are temporary and expire after 15 minutes.</span>
+        <button type="button" id="reset">End session</button>
+      </div>
+      <a href="https://github.com/SathvikBhaskar/DB/blob/main/docs/architecture.md">Read the architecture ↗</a>
+    </footer>
+  </main>
+</body>
+</html>

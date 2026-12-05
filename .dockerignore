@@ -1,0 +1,12 @@
+**
+!CMakeLists.txt
+!cli/
+!cli/**
+!storage/
+!storage/**
+!wal/
+!wal/**
+!playground/
+!playground/server.py
+!playground/static/
+!playground/static/**
