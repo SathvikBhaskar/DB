@@ -19,12 +19,30 @@
     <section class="hero">
       <p class="tag">C++20 <span>/</span> LSM STORAGE ENGINE</p>
       <h1>Ignis Playground</h1>
-      <p>Follow a write from the log to a sorted table, then see what compaction and recovery actually preserve.</p>
+      <p>An embedded C++20 key-value engine. Follow a write from the log to a sorted file, then see what Ignis keeps when it merges those files.</p>
+      <div class="hero-actions">
+        <a id="hero-tour" class="primary cta" href="#tour">Take the 60-second tour</a>
+        <a href="https://github.com/SathvikBhaskar/DB/blob/main/storage/engine.cpp">Read the C++ engine ↗</a>
+      </div>
+      <figure class="preview" aria-labelledby="preview-title">
+        <figcaption id="preview-title"><strong>What compaction changes</strong><span>Recorded sample · not a benchmark</span></figcaption>
+        <div class="preview-compare">
+          <div><span>Before</span><strong>3 tables · 5 rows</strong><small>Older values and a deletion marker coexist.</small></div>
+          <span class="preview-arrow" aria-hidden="true">→</span>
+          <div><span>After</span><strong>1 table · 2 rows</strong><small>Only the latest surviving values remain.</small></div>
+        </div>
+        <p>On reopen, <code>planet</code> is still Jupiter, <code>moon</code> stays deleted, and the next write sequence is still 6.</p>
+      </figure>
     </section>
-    <section class="panel inspector" aria-labelledby="inspector-title">
+    <section id="tour" class="panel inspector" aria-labelledby="inspector-title">
       <div class="section-heading"><span>01</span><h2 id="inspector-title">Engine Inspector</h2></div>
-      <p>This walkthrough runs the native C++ engine on a fresh sample database and captures real storage snapshots. Step through them at your own pace.</p>
-      <button type="button" id="start-inspector" class="primary">Run the engine trace</button>
+      <p>Choose the quick tour for <strong>Write → Compact → Recover</strong>, or explore all 10 snapshots. Both come from a fresh run of the real C++ engine.</p>
+      <div class="tour-actions">
+        <button type="button" id="start-tour" class="primary">Start the 60-second tour</button>
+        <button type="button" id="start-inspector">Run the full 10-step trace</button>
+        <button type="button" id="copy-tour">Copy tour link</button>
+      </div>
+      <p id="share-status" role="status"></p>
       <p id="inspector-status" role="status" aria-live="polite"></p>
       <div id="trace" hidden>
         <nav id="stage-list" aria-label="Trace steps"></nav>

@@ -35,12 +35,15 @@ const lessons = {
 };
 
 const inspector = document.querySelector("#start-inspector");
+const tour = document.querySelector("#start-tour");
+const quickSteps = new Set(["write", "compaction", "crash"]);
 const traceStatus = document.querySelector("#inspector-status");
 const traceArea = document.querySelector("#trace");
 const stageList = document.querySelector("#stage-list");
 const prevStage = document.querySelector("#previous-stage");
 const nextStage = document.querySelector("#next-stage");
 const q = selector => document.querySelector(selector);
+let allFrames = [];
 let frames = [];
 let frame = 0;
 
@@ -110,7 +113,8 @@ function selectFrame(index, focusStage = false) {
   q("#stage-title").textContent = title;
   q("#stage-explanation").textContent = detail;
   const proof = q("#stage-proof");
-  proof.textContent = verdict(now, frames[index - 1]);
+  const fullIndex = allFrames.indexOf(now);
+  proof.textContent = verdict(now, allFrames[fullIndex - 1]);
   proof.hidden = !proof.textContent;
   for (const node of traceArea.querySelectorAll("[data-layer]")) node.classList.toggle("active", layers.includes(node.dataset.layer));
   for (const [i, button] of [...stageList.children].entries()) {
@@ -141,16 +145,9 @@ function selectFrame(index, focusStage = false) {
   if (focusStage) q("#trace-stage").focus();
 }
 
-inspector.addEventListener("click", () => withControls(traceStatus, async () => {
-  traceStatus.textContent = "Running the native sample database…";
-  await start();
-  const report = await request("/api/inspect", {});
-  if (report.schema !== 1 || report.stages?.length !== Object.keys(lessons).length
-      || report.stages.some(step => !Object.hasOwn(lessons, step.id))) {
-    throw Error("This engine trace has an unsupported format.");
-  }
-  remaining(report.remaining);
-  frames = report.stages;
+function showTrace(mode) {
+  const short = mode === "tour";
+  frames = short ? allFrames.filter(step => quickSteps.has(step.id)) : allFrames;
   stageList.replaceChildren(...frames.map((step, index) => {
     const button = element("button", `${String(index + 1).padStart(2, "0")}  ${lessons[step.id][1]}`);
     button.type = "button";
@@ -159,8 +156,48 @@ inspector.addEventListener("click", () => withControls(traceStatus, async () => 
   }));
   traceArea.hidden = false;
   selectFrame(0);
-  traceStatus.textContent = `${frames.length} snapshots recorded. Choose a step or press Next.`;
-}));
+  traceStatus.textContent = short
+    ? "Quick tour: three views from the live trace. Switch to the full trace to see the steps in between."
+    : `${frames.length} snapshots recorded. Choose a step or press Next.`;
+}
+
+function openTrace(mode) {
+  if (allFrames.length) {
+    showTrace(mode);
+    return;
+  }
+  withControls(traceStatus, async () => {
+    traceStatus.textContent = "Running the native sample database…";
+    await start();
+    const report = await request("/api/inspect", {});
+    if (report.schema !== 1 || report.stages?.length !== Object.keys(lessons).length
+        || report.stages.some(step => !Object.hasOwn(lessons, step.id))) {
+      throw Error("This engine trace has an unsupported format.");
+    }
+    remaining(report.remaining);
+    allFrames = report.stages;
+    showTrace(mode);
+  });
+}
+
+inspector.addEventListener("click", () => openTrace("full"));
+tour.addEventListener("click", () => openTrace("tour"));
+q("#hero-tour").addEventListener("click", event => {
+  if (!event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) openTrace("tour");
+});
+q("#copy-tour").addEventListener("click", async () => {
+  const url = new URL(location.pathname, location.origin);
+  url.hash = "tour";
+  const status = q("#share-status");
+  try {
+    await navigator.clipboard.writeText(url.href);
+    status.textContent = "Tour link copied.";
+  } catch {
+    const link = element("a", url.href);
+    link.href = url.href;
+    status.replaceChildren("Tour link: ", link);
+  }
+});
 
 prevStage.addEventListener("click", () => selectFrame(frame - 1, true));
 nextStage.addEventListener("click", () => selectFrame(frame + 1, true));

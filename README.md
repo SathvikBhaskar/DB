@@ -8,7 +8,7 @@ The interesting problem is not storing a key. It is making sure the **latest
 value or deletion survives reopening**, even when a write or checkpoint was
 interrupted.
 
-[Explore the live Engine Inspector](https://ignis-playground.onrender.com/) · [Run the CLI demo](#run-the-demo) · [Read the architecture](docs/architecture.md) · [Linux CI](https://github.com/SathvikBhaskar/DB/actions/workflows/linux.yml)
+[Take the 60-second tour](https://ignis-playground.onrender.com/#tour) · [Run the CLI demo](#run-the-demo) · [Read the architecture](docs/architecture.md) · [Linux CI](https://github.com/SathvikBhaskar/DB/actions/workflows/linux.yml)
 
 ## Browser playground
 
@@ -17,6 +17,15 @@ The **Engine Inspector** shows ten real C++ snapshots: WAL and memtable state,
 sorted table contents, Bloom probes, tombstones, before/after compaction, and
 the sequence watermark that survives reopening. A separate sample demonstrates
 WAL replay after abrupt process exit, without claiming power-loss validation.
+
+| Recorded sample | Before compaction | After compaction |
+| --- | --- | --- |
+| Manifest-selected tables | 3 | 1 |
+| Stored table rows | 5 | 2 |
+
+On reopen, `planet` is still `Jupiter`, `moon` is still absent, and the next
+write sequence remains 6. These are results from one deterministic sample,
+not benchmark claims. You can read this preview even while Render is waking.
 The free Render service may take a minute to wake up. Sessions are temporary;
 use sample data only. [Local setup and deployment](playground/README.md).
 

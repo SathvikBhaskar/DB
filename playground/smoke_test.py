@@ -68,6 +68,13 @@ class WebSmokeTest(unittest.TestCase):
                 self.assertEqual(response.status, 200)
                 self.assertIn(expected, response.read())
 
+    def test_shareable_tour_and_recorded_preview(self):
+        with urlopen(self.url + "/", timeout=5) as response:
+            page = response.read().decode()
+        for text in ('id="tour"', 'href="#tour"', 'Recorded sample',
+                     '3 tables · 5 rows', '1 table · 2 rows', 'next write sequence is still 6'):
+            self.assertIn(text, page)
+
     def test_writes_and_deletes_survive_reopen(self):
         token = self.new()
         self.assertEqual(self.cmd(token, "put")[0], 200)
@@ -133,6 +140,7 @@ class WebSmokeTest(unittest.TestCase):
         high = after[0]["watermark"]
         self.assertGreater(high, max(r["lsn"] for r in after[0]["rows"]))
         self.assertEqual(s["reopen"]["nextLsn"], high + 1)
+        self.assertEqual(s["reopen"]["nextLsn"], 6)
         self.assertEqual(s["reopen"]["tables"], after)
         self.assertEqual(s["reopen"]["reads"]["planet"], "Jupiter")
         self.assertIsNone(s["reopen"]["reads"]["moon"])

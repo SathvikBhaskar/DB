@@ -5,6 +5,9 @@ calls the same `ignis` executable that the command-line demo uses. Each
 command opens the database in a new process, so neither a JS simulation nor a
 long-running process's memory can make the reopen demo pass.
 
+- **[60-second tour](https://ignis-playground.onrender.com/#tour):** Write,
+  compact, and recover in three views of the same native trace. The homepage
+  includes a labeled recorded preview of this sample, not a benchmark.
 - **Engine Inspector:** Ten real C++ storage snapshots, from write and
   checkpoint through tombstones, full compaction, and reopen. Disk cards are
   decoded with the native SSTable reader; their active set comes from the

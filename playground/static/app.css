@@ -100,3 +100,29 @@ footer { margin-top: 1.4rem; }
   .metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .flow { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+.hero { padding-bottom: clamp(1.25rem, 3.5vw, 2rem); }
+.hero > p:not(.tag) { font-size: clamp(1.05rem, 2.6vw, 1.25rem); max-width: 63ch; }
+.hero-actions, .tour-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem 1rem; margin: 1rem 0; }
+.cta { display: inline-block; min-height: 2.75rem; line-height: 1.35; padding: .65rem .8rem; border: 1px solid var(--accent); border-radius: .4rem; font-weight: 700; text-decoration: none; }
+.cta:hover { filter: brightness(1.08); }
+.preview { margin: 1.35rem 0 0; padding: clamp(.75rem, 2.5vw, 1.1rem); max-width: 49rem; border: 1px solid var(--line); border-radius: .6rem; background: var(--panel); }
+.preview figcaption { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: .3rem .8rem; margin-bottom: .65rem; }
+.preview figcaption span, .preview-compare small { color: var(--muted); font-size: .78rem; }
+.preview-compare { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: stretch; gap: clamp(.25rem, 2vw, .85rem); }
+.preview-compare div { padding: .55rem; min-width: 0; background: var(--page); border: 1px solid var(--line); border-radius: .4rem; }
+.preview-compare div span { color: var(--muted); font-size: .8rem; }
+.preview-compare strong, .preview-compare small { display: block; }
+.preview-compare strong { font-size: clamp(.92rem, 2.5vw, 1.2rem); }
+.preview-compare div:last-child { border-color: #8c693e; }
+.preview-compare div:last-child strong, .preview-arrow { color: var(--accent); }
+.preview-arrow { align-self: center; }
+.preview p { margin: .65rem 0 0; font-size: .83rem; }
+#tour { scroll-margin-top: 1rem; }
+#share-status:empty { display: none; }
+#share-status { font-size: .86rem; overflow-wrap: anywhere; }
+@media (max-width: 31rem) {
+  .hero { padding-top: 1.6rem; }
+  .hero h1 { font-size: clamp(2.15rem, 9.5vw, 3.25rem); }
+  .tour-actions { gap: .5rem; }
+}
