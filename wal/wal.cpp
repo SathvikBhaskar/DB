@@ -2,6 +2,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -164,6 +165,13 @@ WAL::~WAL() {
 // ══════════════════════════════════════════════
 
 void WAL::appendAsync(const LogRecord& rec, bool sync) {
+    if (rec.key.size() > kMaxKeySize || rec.value.size() > kMaxValueSize) {
+        throw std::length_error("WAL: key or value exceeds the record size limit");
+    }
+    if (rec.type != LogRecordType::PUT &&
+        (rec.type != LogRecordType::DELETE || !rec.value.empty())) {
+        throw std::invalid_argument("WAL: invalid record type or delete payload");
+    }
     auto op = std::make_shared<PendingOp>();
     op->record = rec;
 
@@ -376,111 +384,91 @@ std::vector<uint8_t> WAL::serializeRecord(uint64_t lsn, LogRecordType type,
 // ──────────────────────────────────────────────
 
 size_t WAL::replay(const std::function<void(const LogRecord&)>& callback) {
+    return replayImpl(callback, false);
+}
+
+size_t WAL::recover(const std::function<void(const LogRecord&)>& callback) {
+    return replayImpl(callback, true);
+}
+
+size_t WAL::replayImpl(const std::function<void(const LogRecord&)>& callback, bool strict) {
     std::unique_lock<std::mutex> lock(mtx_);
     waitForIdle(lock);
-    size_t fsize = fileSize();
-    if (fsize == 0) {
-        spdlog::info("WAL: replay — file is empty, nothing to replay");
-        return 0;
-    }
-
+    const size_t fsize = fileSize();
     std::vector<uint8_t> data(fsize);
-
-    ssize_t bytesRead = ::pread(fd_, data.data(), fsize, 0);
-    if (bytesRead < 0) {
-        throw std::runtime_error("WAL: pread failed: " + std::string(std::strerror(errno)));
+    size_t received = 0;
+    while (received < fsize) {
+        const ssize_t n = ::pread(fd_, data.data() + received, fsize - received,
+                                  static_cast<off_t>(received));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) throw std::runtime_error("WAL: could not read the entire log");
+        received += static_cast<size_t>(n);
     }
-    data.resize(static_cast<size_t>(bytesRead));
-    lock.unlock();
 
+    // Diagnostic replay operates on an immutable copy. Recovery runs before
+    // the engine accepts writes and keeps the WAL idle until repair is durable.
+    if (!strict) lock.unlock();
     size_t offset = 0;
     size_t count = 0;
-
-    while (offset < data.size()) {
-        LogRecord record{};
-        if (!deserializeRecord(data, offset, record)) {
-            spdlog::warn("WAL: replay — stopping at offset {} (corrupted/incomplete record), "
-                         "{} valid records recovered",
-                         offset, count);
-            break;
+    try {
+        while (offset < data.size()) {
+            LogRecord record{};
+            const auto status = deserializeRecord(data, offset, record);
+            if (status != Decode::Complete) {
+                if (!strict) break;
+                if (status != Decode::Torn) {
+                    throw std::runtime_error("WAL: corrupt record; original log left untouched");
+                }
+                if (::ftruncate(fd_, static_cast<off_t>(offset)) != 0) {
+                    throw std::runtime_error("WAL: could not repair the incomplete tail");
+                }
+                syncFile_(fd_);
+                spdlog::warn("WAL: repaired an incomplete final record in '{}'", path_);
+                break;
+            }
+            callback(record);
+            ++count;
         }
-        callback(record);
-        ++count;
+    } catch (...) {
+        if (strict) failure_ = std::current_exception();
+        throw;
     }
-
-    spdlog::info("WAL: replay — recovered {} records from '{}'", count, path_);
     return count;
 }
 
-bool WAL::deserializeRecord(const std::vector<uint8_t>& data, size_t& offset, LogRecord& record) {
-    const size_t startOffset = offset;
+WAL::Decode WAL::deserializeRecord(const std::vector<uint8_t>& data, size_t& offset,
+                                    LogRecord& record) {
+    const size_t start = offset;
+    const size_t available = data.size() - start;
+    // A short final header is recoverable only when its magic prefix agrees.
+    for (size_t i = 0; i < std::min<size_t>(available, 4); ++i) {
+        if (data[start + i] != static_cast<uint8_t>(kWALMagic >> (8 * i))) {
+            return Decode::Corrupt;
+        }
+    }
+    if (available < kWALHeaderSize) return Decode::Torn;
 
-    if (offset + kWALHeaderSize > data.size()) {
-        return false;
+    const auto type = static_cast<LogRecordType>(data[start + 12]);
+    const uint32_t keySize = readU32(data, start + 13);
+    const uint32_t valSize = readU32(data, start + 17);
+    if (keySize > kMaxKeySize || valSize > kMaxValueSize ||
+        (type != LogRecordType::PUT && (type != LogRecordType::DELETE || valSize != 0))) {
+        return Decode::Corrupt;
     }
 
-    uint32_t magic = readU32(data, offset);
-    if (magic != kWALMagic) {
-        spdlog::warn("WAL: bad magic 0x{:08X} at offset {}", magic, offset);
-        return false;
+    const size_t payload = static_cast<size_t>(keySize) + valSize;
+    const size_t crcOffset = kWALHeaderSize + payload;
+    if (available < crcOffset + kWALCRCSize) return Decode::Torn;
+    if (readU32(data, start + crcOffset) != CRC32::compute(data.data() + start, crcOffset)) {
+        return Decode::Corrupt;
     }
-    offset += 4;
-
-    record.lsn = readU64(data, offset);
-    offset += 8;
-
-    uint8_t rawType = data[offset];
-    if (rawType != static_cast<uint8_t>(LogRecordType::PUT) &&
-        rawType != static_cast<uint8_t>(LogRecordType::DELETE)) {
-        spdlog::warn("WAL: invalid record type {} at offset {}", rawType, startOffset);
-        return false;
-    }
-    record.type = static_cast<LogRecordType>(rawType);
-    offset += 1;
-
-    uint32_t keySize = readU32(data, offset);
-    offset += 4;
-    uint32_t valSize = readU32(data, offset);
-    offset += 4;
-
-    static constexpr uint32_t kMaxKeySize = 64 * 1024;
-    static constexpr uint32_t kMaxValSize = 64 * 1024 * 1024;
-    if (keySize > kMaxKeySize || valSize > kMaxValSize) {
-        spdlog::warn("WAL: suspicious sizes key={} val={} at offset {}", keySize, valSize,
-                     startOffset);
-        return false;
-    }
-
-    size_t recordDataSize = static_cast<size_t>(keySize) + static_cast<size_t>(valSize);
-    if (offset + recordDataSize + kWALCRCSize > data.size()) {
-        offset = startOffset;
-        return false;
-    }
-
-    record.key.assign(reinterpret_cast<const char*>(data.data() + offset), keySize);
-    offset += keySize;
-
-    if (valSize > 0) {
-        record.value.assign(reinterpret_cast<const char*>(data.data() + offset), valSize);
-    } else {
-        record.value.clear();
-    }
-    offset += valSize;
-
-    uint32_t storedCRC = readU32(data, offset);
-
-    size_t crcDataLen = offset - startOffset;
-    uint32_t computedCRC = CRC32::compute(data.data() + startOffset, crcDataLen);
-
-    if (storedCRC != computedCRC) {
-        spdlog::warn("WAL: CRC mismatch at offset {} (stored=0x{:08X}, computed=0x{:08X})",
-                     startOffset, storedCRC, computedCRC);
-        offset = startOffset;
-        return false;
-    }
-
-    offset += kWALCRCSize;
-    return true;
+    const auto* bytes = reinterpret_cast<const char*>(data.data() + start + kWALHeaderSize);
+    record.lsn = readU64(data, start + 4);
+    record.type = type;
+    record.key.assign(bytes, keySize);
+    record.value.assign(bytes + keySize, valSize);
+    offset = start + crcOffset + kWALCRCSize;
+    return Decode::Complete;
 }
 
 }  // namespace ignis

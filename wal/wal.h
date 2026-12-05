@@ -36,6 +36,8 @@ static constexpr size_t kWALHeaderSize = 21;
 
 // CRC trailer size
 static constexpr size_t kWALCRCSize = 4;
+static constexpr uint32_t kMaxKeySize = 64U * 1024;
+static constexpr uint32_t kMaxValueSize = 64U * 1024 * 1024;
 
 enum class LogRecordType : uint8_t {
     PUT = 1,
@@ -121,10 +123,11 @@ public:
 
     // ── Recovery ──
 
-    // Replay all valid records from the WAL file.
-    // Stops at first corrupted or incomplete record (crash truncation).
-    // Returns the number of valid records replayed.
+    // Diagnostic, read-only replay of the valid prefix. Do not use on engine startup.
     size_t replay(const std::function<void(const LogRecord&)>& callback);
+
+    // Startup replay: reject corrupt records, repair and sync a torn final record.
+    size_t recover(const std::function<void(const LogRecord&)>& callback);
 
     // ── Accessors ──
 
@@ -152,8 +155,10 @@ private:
     static std::vector<uint8_t> serializeRecord(uint64_t lsn, LogRecordType type,
                                                  std::string_view key, std::string_view value);
 
-    // Attempt to read one record from buffer at `offset`.
-    static bool deserializeRecord(const std::vector<uint8_t>& data, size_t& offset, LogRecord& record);
+    enum class Decode { Complete, Torn, Corrupt };
+    static Decode deserializeRecord(const std::vector<uint8_t>& data, size_t& offset,
+                                    LogRecord& record);
+    size_t replayImpl(const std::function<void(const LogRecord&)>& callback, bool strict);
 
     std::string path_;
     int fd_;  // File descriptor (POSIX)

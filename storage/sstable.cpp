@@ -1,5 +1,7 @@
 #include "sstable.h"
 
+#include <limits>
+
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -58,8 +60,17 @@ SSTableReader::SSTableReader(const std::string& path) : path_(path) {
                                  std::to_string(header_.version) + " in: " + path);
     }
 
+    if (header_.indexOffset < kSSTableHeaderSize ||
+        header_.bloomOffset < header_.indexOffset || header_.bloomOffset > fileData_.size()) {
+        throw std::runtime_error("SSTableReader: invalid block boundaries in " + path_);
+    }
     loadIndex();
     loadBloom();
+    for (const auto& item : index_) {
+        if (!bloom_->mightContain(item.key)) {
+            throw std::runtime_error("SSTableReader: bloom filter does not match index in " + path_);
+        }
+    }
 
     spdlog::debug("SSTableReader: opened '{}' — {} entries, maxLSN={}",
                   path, header_.entryCount, maxLSN_);
@@ -95,26 +106,42 @@ SSTableReader& SSTableReader::operator=(SSTableReader&& other) noexcept {
 // ══════════════════════════════════════════════
 
 void SSTableReader::loadIndex() {
-    index_.clear();
-    index_.reserve(header_.entryCount);
-
+    constexpr size_t indexEntryHeader = 4 + 8;
+    constexpr size_t dataEntryHeader = 4 + 4 + 8 + 1;
+    const auto end = static_cast<size_t>(header_.bloomOffset);
     size_t pos = static_cast<size_t>(header_.indexOffset);
-
+    size_t dataPos = kSSTableHeaderSize;
+    if (header_.entryCount > (end - pos) / indexEntryHeader ||
+        header_.entryCount > (pos - dataPos) / dataEntryHeader) {
+        throw std::runtime_error("SSTableReader: invalid entry count in " + path_);
+    }
+    index_.reserve(static_cast<size_t>(header_.entryCount));
     for (uint64_t i = 0; i < header_.entryCount; ++i) {
-        if (pos + 4 > fileData_.size()) break;
-        uint32_t keySize = readLE<uint32_t>(fileData_.data() + pos); pos += 4;
-        if (pos + keySize + 8 > fileData_.size()) break;
+        if (end - pos < indexEntryHeader) {
+            throw std::runtime_error("SSTableReader: truncated index in " + path_);
+        }
+        const uint32_t keySize = readLE<uint32_t>(fileData_.data() + pos);
+        pos += 4;
+        if (keySize > end - pos - 8) {
+            throw std::runtime_error("SSTableReader: truncated index key in " + path_);
+        }
         std::string key(reinterpret_cast<const char*>(fileData_.data() + pos), keySize);
         pos += keySize;
-        uint64_t offset = readLE<uint64_t>(fileData_.data() + pos); pos += 8;
+        const uint64_t offset = readLE<uint64_t>(fileData_.data() + pos);
+        pos += 8;
+        if (offset != dataPos || (!index_.empty() && index_.back().key >= key)) {
+            throw std::runtime_error("SSTableReader: invalid index ordering or position in " + path_);
+        }
+        const auto entry = readEntry(offset);
+        if (entry.key != key) {
+            throw std::runtime_error("SSTableReader: index key does not match data in " + path_);
+        }
+        dataPos += dataEntryHeader + entry.key.size() + entry.value.size();
+        if (entry.lsn > maxLSN_) maxLSN_ = entry.lsn;
         index_.push_back({std::move(key), offset});
     }
-
-    // Track maxLSN
-    maxLSN_ = 0;
-    for (const auto& idx : index_) {
-        SSTableEntry entry = readEntry(idx.offset);
-        if (entry.lsn > maxLSN_) maxLSN_ = entry.lsn;
+    if (pos != end || dataPos != header_.indexOffset) {
+        throw std::runtime_error("SSTableReader: unused bytes in a table block in " + path_);
     }
 }
 
@@ -124,24 +151,16 @@ void SSTableReader::loadIndex() {
 
 void SSTableReader::loadBloom() {
     size_t pos = static_cast<size_t>(header_.bloomOffset);
-    if (pos + 8 > fileData_.size()) {
-        spdlog::warn("SSTableReader: bloom block missing or truncated in '{}'", path_);
-        // Create an always-returning-true bloom (degenerate, never rejects)
-        bloom_ = std::make_unique<BloomFilter>(std::vector<uint8_t>{}, uint64_t{0});
-        return;
+    if (fileData_.size() - pos < 8) {
+        throw std::runtime_error("SSTableReader: truncated bloom block in " + path_);
     }
-
-    uint64_t numBits = readLE<uint64_t>(fileData_.data() + pos); pos += 8;
-    size_t byteCount = (numBits + 7) / 8;
-
-    if (pos + byteCount > fileData_.size()) {
-        spdlog::warn("SSTableReader: bloom block truncated in '{}'", path_);
-        bloom_ = std::make_unique<BloomFilter>(std::vector<uint8_t>{}, uint64_t{0});
-        return;
+    const uint64_t numBits = readLE<uint64_t>(fileData_.data() + pos);
+    pos += 8;
+    if (numBits < 64 || numBits > std::numeric_limits<uint32_t>::max() ||
+        numBits % 8 != 0 || numBits / 8 != fileData_.size() - pos) {
+        throw std::runtime_error("SSTableReader: invalid bloom size in " + path_);
     }
-
-    std::vector<uint8_t> bits(fileData_.data() + pos,
-                              fileData_.data() + pos + byteCount);
+    std::vector<uint8_t> bits(fileData_.begin() + static_cast<ptrdiff_t>(pos), fileData_.end());
     bloom_ = std::make_unique<BloomFilter>(std::move(bits), numBits);
 }
 
@@ -150,18 +169,24 @@ void SSTableReader::loadBloom() {
 // ══════════════════════════════════════════════
 
 SSTableEntry SSTableReader::readEntry(uint64_t offset) const {
-    size_t pos = static_cast<size_t>(offset);
-    const uint8_t* data = fileData_.data();
-
-    uint32_t keySize = readLE<uint32_t>(data + pos); pos += 4;
-    uint32_t valSize = readLE<uint32_t>(data + pos); pos += 4;
-    uint64_t lsn     = readLE<uint64_t>(data + pos); pos += 8;
-    uint8_t  tomb    = data[pos];                     pos += 1;
-
-    std::string key(reinterpret_cast<const char*>(data + pos), keySize);   pos += keySize;
-    std::string value(reinterpret_cast<const char*>(data + pos), valSize);
-
-    return {std::move(key), std::move(value), lsn, tomb != 0};
+    constexpr size_t entryHeader = 4 + 4 + 8 + 1;
+    const auto end = static_cast<size_t>(header_.indexOffset);
+    if (offset < kSSTableHeaderSize || offset > end || end - offset < entryHeader) {
+        throw std::runtime_error("SSTableReader: invalid data entry offset in " + path_);
+    }
+    const auto pos = static_cast<size_t>(offset);
+    const uint8_t* data = fileData_.data() + pos;
+    const uint32_t keySize = readLE<uint32_t>(data);
+    const uint32_t valSize = readLE<uint32_t>(data + 4);
+    const uint64_t lsn = readLE<uint64_t>(data + 8);
+    const uint8_t tomb = data[16];
+    const size_t payloadRoom = end - pos - entryHeader;
+    if (tomb > 1 || lsn == std::numeric_limits<uint64_t>::max() ||
+        keySize > payloadRoom || valSize > payloadRoom - keySize) {
+        throw std::runtime_error("SSTableReader: invalid or truncated data entry in " + path_);
+    }
+    const char* bytes = reinterpret_cast<const char*>(data + entryHeader);
+    return {std::string(bytes, keySize), std::string(bytes + keySize, valSize), lsn, tomb != 0};
 }
 
 // ══════════════════════════════════════════════

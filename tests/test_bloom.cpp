@@ -240,14 +240,14 @@ TEST_F(BloomTest, NegativeLookupPerformance) {
 TEST_F(BloomTest, SSTableBuilderBloomIntegration) {
     std::string path = testDir_ + "/bloom_test.sst";
 
-    // Build SSTable directly with bloom
+    // The builder requires ascending keys, just like input from the memtable.
     {
         ignis::SSTableBuilder builder(path, 5);
         builder.add("alpha", "a", 1, false);
         builder.add("beta",  "b", 2, false);
-        builder.add("gamma", "g", 3, false);
-        builder.add("delta", "d", 4, false);
-        builder.add("epsilon", "e", 5, false);
+        builder.add("delta", "d", 3, false);
+        builder.add("epsilon", "e", 4, false);
+        builder.add("gamma", "g", 5, false);
         builder.finish();
     }
 

@@ -287,20 +287,10 @@ TEST_F(EngineTest, CorruptedWALMidway) {
         }
     }
 
-    // Recovery: should stop at corruption but recover everything before it
-    {
-        ignis::LSMEngine engine(testDir_);
-        size_t recovered = engine.memtableSize();
-        EXPECT_GT(recovered, 0) << "Should recover at least some records";
-        EXPECT_LT(recovered, 50) << "Should NOT recover records after corruption";
-
-        // All recovered records must be correct
-        for (size_t i = 0; i < recovered; ++i) {
-            auto result = engine.get("key_" + std::to_string(i));
-            ASSERT_TRUE(result.has_value()) << "Recovered key_" << i << " must be valid";
-            EXPECT_EQ(*result, "val_" + std::to_string(i));
-        }
-    }
+    // Opening for writes must refuse uncertain data, not expose a partial store.
+    const auto size = fs::file_size(testDir_ + "/wal.log");
+    EXPECT_THROW(ignis::LSMEngine engine(testDir_), std::runtime_error);
+    EXPECT_EQ(fs::file_size(testDir_ + "/wal.log"), size);
 }
 
 // ══════════════════════════════════════════════
@@ -446,4 +436,62 @@ TEST_F(EngineTest, ConcurrentCallsSurviveFlushAndReopen) {
             else EXPECT_EQ(reopened.get(id), id);
         }
     }
+}
+
+TEST_F(EngineTest, RepairedTailAcceptsWritesThatSurviveAnotherRestart) {
+    const auto log = fs::path(testDir_) / "wal.log";
+    {
+        ignis::LSMEngine engine(testDir_, 0);
+        engine.put("committed", "one");
+        engine.put("last", "interrupted");
+    }
+    fs::resize_file(log, fs::file_size(log) - 1);
+    {
+        ignis::LSMEngine engine(testDir_, 0);
+        EXPECT_EQ(engine.get("committed"), "one");
+        EXPECT_FALSE(engine.get("last").has_value());
+        engine.put("after-reopen", "two");
+    }
+    ignis::LSMEngine engine(testDir_, 0);
+    EXPECT_EQ(engine.get("committed"), "one");
+    EXPECT_EQ(engine.get("after-reopen"), "two");
+}
+
+TEST_F(EngineTest, RejectsOutOfRangeKeysWithoutPoisoningStore) {
+    const std::string boundary(ignis::kMaxKeySize, 'x');
+    {
+        ignis::LSMEngine engine(testDir_, 0);
+        engine.put(boundary, "within-limit");
+        EXPECT_THROW(engine.put(boundary + 'x', "too-big"), std::length_error);
+        engine.put("later", "still-valid");
+    }
+    ignis::LSMEngine engine(testDir_, 0);
+    EXPECT_EQ(engine.get(boundary), "within-limit");
+    EXPECT_EQ(engine.get("later"), "still-valid");
+}
+
+TEST_F(EngineTest, RefusesSecondOpenAndReleasesLockOnClose) {
+    {
+        ignis::LSMEngine engine(testDir_, 0);
+        engine.put("shared", "one");
+        EXPECT_THROW(ignis::LSMEngine sameDirectory(testDir_, 0), std::runtime_error);
+    }
+    ignis::LSMEngine reopened(testDir_, 0);
+    EXPECT_EQ(reopened.get("shared"), "one");
+}
+
+TEST_F(EngineTest, MissingActiveTableDoesNotOpenPartialDatabase) {
+    const auto table = fs::path(testDir_) / "sst_000001.sst";
+    const auto backup = fs::path(testDir_) / "table.saved";
+    {
+        ignis::LSMEngine engine(testDir_, 0);
+        engine.put("saved", "value");
+        engine.flushMemTable();
+    }
+    fs::rename(table, backup);
+    EXPECT_THROW(ignis::LSMEngine engine(testDir_), std::runtime_error);
+    EXPECT_TRUE(fs::exists(backup));
+    fs::rename(backup, table);
+    ignis::LSMEngine reopened(testDir_, 0);
+    EXPECT_EQ(reopened.get("saved"), "value");
 }

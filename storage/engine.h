@@ -102,11 +102,8 @@ private:
     // Generate SSTable filename: sst_000001.sst, sst_000002.sst, ...
     [[nodiscard]] std::string nextSSTablePath();
 
-    // Load SSTables: manifest replay (primary) or directory scan (fallback)
+    // Validate the manifest and every table it lists.
     void loadSSTables();
-
-    // Fallback: scan directory for SSTables (legacy / first boot)
-    void loadSSTablesFromDirectory();
 
     // Delete stray SSTable files not in the manifest active set
     void cleanStrayFiles();
@@ -114,7 +111,9 @@ private:
     // Serializes all calls on one instance, including maintenance and table reads.
     mutable std::mutex mutex_;
     bool maintenanceFailed_ = false;
+    class DirectoryLock;
     std::string dataDir_;
+    std::unique_ptr<DirectoryLock> directoryLock_;
     WAL wal_;
     MemTable memtable_;
     std::atomic<uint64_t> nextLSN_{1};

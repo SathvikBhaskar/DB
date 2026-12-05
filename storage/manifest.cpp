@@ -13,6 +13,7 @@
 
 // POSIX
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace ignis {
@@ -120,7 +121,7 @@ static constexpr size_t kMinRecordSize = 13;
 Manifest::Manifest(const std::string& path) : path_(path) {
     // Replay existing manifest to build active set
     if (std::filesystem::exists(path)) {
-        active_ = replay(path);
+        active_ = readManifest(path, true);
     }
 
     // Open for append
@@ -227,27 +228,37 @@ void Manifest::replaceActiveSet(const std::set<std::string>& filenames) {
 // ══════════════════════════════════════════════
 
 std::set<std::string> Manifest::replay(const std::string& path) {
+    return readManifest(path, false);
+}
+
+std::set<std::string> Manifest::readManifest(const std::string& path, bool strict) {
     std::set<std::string> active;
-
-    // Read entire file into memory using POSIX (avoids most-vexing-parse)
-    int rfd = ::open(path.c_str(), O_RDONLY);
-    if (rfd < 0) return active;
-
-    auto fileSize = std::filesystem::file_size(path);
-    std::vector<uint8_t> fileData(fileSize);
+    struct ReadFd {
+        int value;
+        ~ReadFd() { if (value >= 0) ::close(value); }
+    } fd{::open(path.c_str(), O_RDONLY | O_CLOEXEC)};
+    if (fd.value < 0) {
+        if (!strict && errno == ENOENT) return active;
+        throw std::runtime_error("Manifest: cannot read " + path);
+    }
+    struct stat st {};
+    if (::fstat(fd.value, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        throw std::runtime_error("Manifest: cannot determine a regular file size for " + path);
+    }
+    std::vector<uint8_t> fileData(static_cast<size_t>(st.st_size));
     size_t totalRead = 0;
-    while (totalRead < fileSize) {
-        ssize_t n = ::read(rfd, fileData.data() + totalRead, fileSize - totalRead);
-        if (n <= 0) break;
+    while (totalRead < fileData.size()) {
+        const ssize_t n = ::read(fd.value, fileData.data() + totalRead, fileData.size() - totalRead);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) throw std::runtime_error("Manifest: could not read the entire file " + path);
         totalRead += static_cast<size_t>(n);
     }
-    ::close(rfd);
 
     size_t pos = 0;
     size_t totalSize = totalRead;
     int recordCount = 0;
 
-    while (pos + kMinRecordSize <= totalSize) {
+    while (totalSize - pos >= kMinRecordSize) {
         const uint8_t* p = fileData.data() + pos;
 
         // Read magic
@@ -269,7 +280,7 @@ std::set<std::string> Manifest::replay(const std::string& path) {
         uint32_t nameLen = readLE<uint32_t>(p); p += 4;
 
         // Bounds check: need nameLen + 4 (CRC) more bytes
-        if (pos + kMinRecordSize + nameLen > totalSize) {
+        if (nameLen > totalSize - pos - kMinRecordSize) {
             spdlog::warn("Manifest: truncated record at offset {} — stopping replay", pos);
             break;
         }
@@ -300,6 +311,9 @@ std::set<std::string> Manifest::replay(const std::string& path) {
         pos += kMinRecordSize + nameLen;
     }
 
+    if (strict && pos != totalSize) {
+        throw std::runtime_error("Manifest: invalid or incomplete metadata in " + path);
+    }
     spdlog::info("Manifest: replayed {} records — {} active SSTables",
                  recordCount, active.size());
     return active;

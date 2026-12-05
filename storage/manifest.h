@@ -13,7 +13,7 @@ namespace ignis {
 // ══════════════════════════════════════════════
 //
 // Records active SSTables. Authoritative source of truth
-// for which SSTables exist. Directory scans are fallback only.
+// for which SSTables exist. Opening the manifest requires a complete valid log.
 //
 // Record format:
 //   | Magic    (4B) = 0xCAFEFACE     |
@@ -27,8 +27,8 @@ namespace ignis {
 //   2 = REMOVE_SST — SSTable removed (after compaction)
 //
 // Recovery:
-//   Replay sequentially. Stop at first corrupt/incomplete record.
-//   Result is the authoritative set<string> of active SSTables.
+//   The constructor rejects a corrupt or incomplete manifest. The read-only
+//   diagnostic replay can inspect its valid prefix without writing anything.
 // ══════════════════════════════════════════════
 
 class Manifest {
@@ -60,7 +60,7 @@ public:
 
     // ── Read Operations ──
 
-    // Replay manifest and return the set of active SSTable filenames.
+    // Read-only diagnostic replay of the valid prefix, not for opening a database.
     // Static: can be called without holding the manifest open.
     [[nodiscard]] static std::set<std::string> replay(const std::string& path);
 
@@ -76,6 +76,7 @@ public:
     [[nodiscard]] const std::string& path() const { return path_; }
 
 private:
+    static std::set<std::string> readManifest(const std::string& path, bool strict);
     void appendRecord(RecordType type, std::string_view filename);
 
     // CRC32 over the record bytes (excluding the CRC field itself)

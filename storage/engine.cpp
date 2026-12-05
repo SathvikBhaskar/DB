@@ -3,11 +3,18 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <queue>
 #include <regex>
 #include <stdexcept>
+
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "storage/sstable_builder.h"
 
@@ -22,23 +29,54 @@ std::string prepareDataDirectory(const std::string& path) {
 }
 }  // namespace
 
+// Keep the descriptor alive until after the WAL worker and engine are closed.
+class LSMEngine::DirectoryLock {
+public:
+    explicit DirectoryLock(const std::string& directory) {
+        const auto lockPath = directory + "/LOCK";
+        fd_ = ::open(lockPath.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd_ < 0) {
+            throw std::runtime_error("LSMEngine: cannot open directory lock: " +
+                                     std::string(std::strerror(errno)));
+        }
+        struct stat st {};
+        if (::fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode)) {
+            ::close(fd_);
+            throw std::runtime_error("LSMEngine: directory lock must be a regular file");
+        }
+        int status;
+        do { status = ::flock(fd_, LOCK_EX | LOCK_NB); } while (status != 0 && errno == EINTR);
+        if (status != 0) {
+            const int error = errno;
+            ::close(fd_);
+            throw std::runtime_error(error == EWOULDBLOCK ?
+                "LSMEngine: data directory is already open" :
+                "LSMEngine: cannot lock data directory: " + std::string(std::strerror(error)));
+        }
+    }
+
+    ~DirectoryLock() { ::close(fd_); }
+    DirectoryLock(const DirectoryLock&) = delete;
+    DirectoryLock& operator=(const DirectoryLock&) = delete;
+
+private:
+    int fd_;
+};
+
 // ══════════════════════════════════════════════
 // Construction / Destruction
 // ══════════════════════════════════════════════
 
 LSMEngine::LSMEngine(const std::string& dataDir, int batchWindowMs)
     : dataDir_(prepareDataDirectory(dataDir)),
+      directoryLock_(std::make_unique<DirectoryLock>(dataDir_)),
       wal_(dataDir_ + "/wal.log", batchWindowMs),
       memtable_(),
       nextLSN_(1) {
-    // Step 1: Load SSTables (manifest-first, directory-scan fallback)
     loadSSTables();
-
-    // Step 2: Clean stray files not tracked by manifest
-    cleanStrayFiles();
-
-    // Step 3: Replay WAL (rebuilds memtable with entries not yet flushed)
     recover();
+    // No deletion until the manifest, its tables, and the WAL have been checked.
+    cleanStrayFiles();
 
     spdlog::info("LSMEngine: initialized at '{}', nextLSN={}, {} SSTables",
                  dataDir_, nextLSN_.load(), sstables_.size());
@@ -361,131 +399,46 @@ void LSMEngine::compactLevel0Locked() try {
 // ══════════════════════════════════════════════
 
 std::string LSMEngine::nextSSTablePath() {
+    if (nextSSTableGen_ > 999999) throw std::runtime_error("LSMEngine: exhausted table names");
     char buf[32];
     std::snprintf(buf, sizeof(buf), "sst_%06u.sst", nextSSTableGen_++);
     return dataDir_ + "/" + buf;
 }
 
 // ══════════════════════════════════════════════
-// Load SSTables: Manifest-First, Directory Fallback
+// Load and validate the full active table set.
 // ══════════════════════════════════════════════
 
 void LSMEngine::loadSSTables() {
-    std::string manifestPath = dataDir_ + "/MANIFEST";
-
-    if (fs::exists(manifestPath)) {
-        // ── Primary: Manifest replay ──
-        spdlog::info("LSMEngine: found MANIFEST — replaying for active SSTables");
-        manifest_ = std::make_unique<Manifest>(manifestPath);
-
-        const auto& activeSet = manifest_->activeSet();
-
-        // Extract generation numbers and sort descending (newest first)
-        std::vector<std::pair<uint32_t, std::string>> sstFiles;
-        std::regex sstPattern(R"(sst_(\d{6})\.sst)");
-
-        for (const auto& filename : activeSet) {
-            std::smatch match;
-            if (std::regex_match(filename, match, sstPattern)) {
-                uint32_t gen = static_cast<uint32_t>(std::stoul(match[1].str()));
-                sstFiles.push_back({gen, dataDir_ + "/" + filename});
-
-                if (gen >= nextSSTableGen_) {
-                    nextSSTableGen_ = gen + 1;
-                }
+    const std::string manifestPath = dataDir_ + "/MANIFEST";
+    const std::regex tableName(R"(sst_([0-9]{6})[.]sst)");
+    if (!fs::exists(manifestPath)) {
+        for (const auto& entry : fs::directory_iterator(dataDir_)) {
+            if (std::regex_match(entry.path().filename().string(), tableName)) {
+                throw std::runtime_error("LSMEngine: MANIFEST is missing; existing tables were preserved");
             }
-        }
-
-        // Sort newest-first
-        std::sort(sstFiles.begin(), sstFiles.end(),
-                  [](const auto& a, const auto& b) { return a.first > b.first; });
-
-        for (const auto& [gen, path] : sstFiles) {
-            try {
-                auto reader = std::make_unique<SSTableReader>(path);
-                spdlog::info("LSMEngine: [manifest] loaded SSTable gen={} — {} entries, maxLSN={}",
-                             gen, reader->entryCount(), reader->maxLSN());
-
-                uint64_t maxLSN = reader->maxLSN();
-                uint64_t expected = nextLSN_.load(std::memory_order_relaxed);
-                while (maxLSN + 1 > expected) {
-                    if (nextLSN_.compare_exchange_weak(expected, maxLSN + 1,
-                                                        std::memory_order_relaxed)) {
-                        break;
-                    }
-                }
-
-                sstables_.push_back(std::move(reader));
-            } catch (const std::exception& e) {
-                spdlog::error("LSMEngine: failed to load SSTable '{}': {}", path, e.what());
-            }
-        }
-    } else {
-        // ── Fallback: Directory scan (legacy / first boot) ──
-        spdlog::info("LSMEngine: no MANIFEST found — falling back to directory scan");
-        loadSSTablesFromDirectory();
-
-        // Create new manifest and seed with discovered SSTables
-        manifest_ = std::make_unique<Manifest>(manifestPath);
-        for (const auto& sst : sstables_) {
-            std::string filename = fs::path(sst->path()).filename().string();
-            manifest_->addSSTable(filename);
-        }
-        if (!sstables_.empty()) {
-            Manifest::fsyncDirectory(dataDir_);
         }
     }
 
-    spdlog::info("LSMEngine: loaded {} SSTables, nextSSTableGen={}",
-                 sstables_.size(), nextSSTableGen_);
-}
-
-// ══════════════════════════════════════════════
-// Fallback: Directory Scan (identical to old logic)
-// ══════════════════════════════════════════════
-
-void LSMEngine::loadSSTablesFromDirectory() {
-    std::vector<std::pair<uint32_t, std::string>> sstFiles;
-
-    if (!fs::exists(dataDir_)) return;
-
-    std::regex sstPattern(R"(sst_(\d{6})\.sst)");
-    for (const auto& entry : fs::directory_iterator(dataDir_)) {
-        if (!entry.is_regular_file()) continue;
-        std::string filename = entry.path().filename().string();
+    manifest_ = std::make_unique<Manifest>(manifestPath);
+    std::vector<std::pair<uint32_t, std::string>> tables;
+    for (const auto& filename : manifest_->activeSet()) {
         std::smatch match;
-        if (std::regex_match(filename, match, sstPattern)) {
-            uint32_t gen = static_cast<uint32_t>(std::stoul(match[1].str()));
-            sstFiles.push_back({gen, entry.path().string()});
-
-            if (gen >= nextSSTableGen_) {
-                nextSSTableGen_ = gen + 1;
-            }
+        if (!std::regex_match(filename, match, tableName)) {
+            throw std::runtime_error("LSMEngine: invalid table name in MANIFEST");
         }
+        const auto generation = static_cast<uint32_t>(std::stoul(match[1].str()));
+        tables.emplace_back(generation, filename);
+        nextSSTableGen_ = std::max(nextSSTableGen_, generation + 1);
     }
 
-    std::sort(sstFiles.begin(), sstFiles.end(),
-              [](const auto& a, const auto& b) { return a.first > b.first; });
-
-    for (const auto& [gen, path] : sstFiles) {
-        try {
-            auto reader = std::make_unique<SSTableReader>(path);
-            spdlog::info("LSMEngine: [dirscan] loaded SSTable gen={} — {} entries, maxLSN={}",
-                         gen, reader->entryCount(), reader->maxLSN());
-
-            uint64_t maxLSN = reader->maxLSN();
-            uint64_t expected = nextLSN_.load(std::memory_order_relaxed);
-            while (maxLSN + 1 > expected) {
-                if (nextLSN_.compare_exchange_weak(expected, maxLSN + 1,
-                                                    std::memory_order_relaxed)) {
-                    break;
-                }
-            }
-
-            sstables_.push_back(std::move(reader));
-        } catch (const std::exception& e) {
-            spdlog::error("LSMEngine: failed to load SSTable '{}': {}", path, e.what());
-        }
+    std::sort(tables.rbegin(), tables.rend());
+    for (const auto& entry : tables) {
+        // A missing or unreadable active table must never be treated as an empty one.
+        auto reader = std::make_unique<SSTableReader>(dataDir_ + "/" + entry.second);
+        nextLSN_.store(std::max(nextLSN_.load(std::memory_order_relaxed), reader->maxLSN() + 1),
+                       std::memory_order_relaxed);
+        sstables_.push_back(std::move(reader));
     }
 }
 
@@ -524,7 +477,7 @@ void LSMEngine::recover() {
     requireUsable();
     spdlog::info("LSMEngine: starting recovery from WAL...");
 
-    size_t count = wal_.replay([this](const LogRecord& rec) {
+    size_t count = wal_.recover([this](const LogRecord& rec) {
         if (rec.type == LogRecordType::PUT) {
             memtable_.put(rec.key, rec.value, rec.lsn);
         } else {

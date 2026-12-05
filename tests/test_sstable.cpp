@@ -218,12 +218,9 @@ TEST_F(SSTableTest, CorruptSSTableHeaderRejected) {
     // Should throw on open
     EXPECT_THROW(ignis::SSTableReader reader(sstPath), std::runtime_error);
 
-    // Engine should skip corrupt SSTable and still start
-    {
-        ignis::LSMEngine engine(testDir_);
-        EXPECT_EQ(engine.sstableCount(), 0)
-            << "Corrupt SSTable must be skipped";
-    }
+    // The engine must also refuse to open rather than silently omit an active table.
+    EXPECT_THROW(ignis::LSMEngine engine(testDir_), std::runtime_error);
+    EXPECT_TRUE(fs::exists(sstPath));
 }
 
 // ══════════════════════════════════════════════
@@ -376,4 +373,16 @@ TEST_F(SSTableTest, AutoFlushOnThreshold) {
         auto result = engine.get("key_" + std::to_string(i));
         ASSERT_TRUE(result.has_value()) << "Missing key_" << i;
     }
+}
+
+TEST_F(SSTableTest, IncompleteTableIsRejectedWithoutCleanup) {
+    const auto table = fs::path(testDir_) / "sst_000001.sst";
+    {
+        ignis::LSMEngine engine(testDir_, 0);
+        engine.put("key", "value");
+        engine.flushMemTable();
+    }
+    fs::resize_file(table, fs::file_size(table) - 1);
+    EXPECT_THROW(ignis::LSMEngine engine(testDir_), std::runtime_error);
+    EXPECT_TRUE(fs::exists(table));
 }

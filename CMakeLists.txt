@@ -42,3 +42,7 @@ find_package(GTest REQUIRED)
 add_subdirectory(wal)
 add_subdirectory(storage)
 add_subdirectory(tests)
+
+# Minimal command-line example for exercising the embedded engine.
+add_executable(ignis cli/main.cpp)
+target_link_libraries(ignis PRIVATE ignis_storage)

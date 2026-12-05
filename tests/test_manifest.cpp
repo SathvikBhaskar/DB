@@ -297,3 +297,32 @@ TEST_F(ManifestTest, SnapshotReplacesActiveSetAndLaterAppendsUseNewFile) {
     manifest.replaceActiveSet({});
     EXPECT_TRUE(ignis::Manifest::replay(path).empty());
 }
+
+TEST_F(ManifestTest, IncompleteMetadataDoesNotDeleteAnyTables) {
+    {
+        ignis::LSMEngine engine(testDir_, 0);
+        engine.put("first", "one");
+        engine.flushMemTable();
+        engine.put("second", "two");
+        engine.flushMemTable();
+    }
+    const fs::path directory(testDir_);
+    const auto manifest = directory / "MANIFEST";
+    fs::resize_file(manifest, fs::file_size(manifest) - 1);
+    EXPECT_THROW(ignis::LSMEngine engine(testDir_), std::runtime_error);
+    EXPECT_TRUE(fs::exists(directory / "sst_000001.sst"));
+    EXPECT_TRUE(fs::exists(directory / "sst_000002.sst"));
+}
+
+TEST_F(ManifestTest, MissingManifestWithExistingTablesDoesNotGuess) {
+    {
+        ignis::LSMEngine engine(testDir_, 0);
+        engine.put("first", "one");
+        engine.flushMemTable();
+    }
+    const fs::path directory(testDir_);
+    fs::rename(directory / "MANIFEST", directory / "manifest.saved");
+    EXPECT_THROW(ignis::LSMEngine engine(testDir_), std::runtime_error);
+    EXPECT_TRUE(fs::exists(directory / "sst_000001.sst"));
+    EXPECT_FALSE(fs::exists(directory / "MANIFEST"));
+}
