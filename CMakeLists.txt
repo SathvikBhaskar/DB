@@ -47,3 +47,7 @@ endif()
 # Minimal command-line example for exercising the embedded engine.
 add_executable(ignis cli/main.cpp)
 target_link_libraries(ignis PRIVATE ignis_storage)
+
+# Fixed, disposable walkthrough used by the browser Engine Inspector.
+add_executable(ignis-inspect cli/inspect.cpp)
+target_link_libraries(ignis-inspect PRIVATE ignis_storage)

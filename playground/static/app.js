@@ -7,7 +7,7 @@ const recovery = document.querySelector("#recovery-status");
 const steps = document.querySelector("#recovery-steps");
 const reset = document.querySelector("#reset");
 const run = document.querySelector("#run-recovery");
-const controls = [...document.querySelectorAll("button")];
+const controls = [...form.querySelectorAll("button"), run, reset, document.querySelector("#start-inspector")];
 let token = "";
 let pending = false;
 

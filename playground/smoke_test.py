@@ -63,7 +63,7 @@ class WebSmokeTest(unittest.TestCase):
 
     def test_page_and_health(self):
         for path, expected in (("/", b"Ignis Playground"), ("/app.js", b"/api/recovery"),
-                               ("/app.css", b"color-scheme"), ("/healthz", b'"ok"')):
+                               ("/app.css", b"color-scheme"), ("/inspector.js", b"/api/inspect"), ("/healthz", b'"ok"')):
             with urlopen(self.url + path, timeout=5) as response:
                 self.assertEqual(response.status, 200)
                 self.assertIn(expected, response.read())
@@ -99,6 +99,48 @@ class WebSmokeTest(unittest.TestCase):
         self.assertEqual(self.cmd(token, "put", value="a" * 257)[0], 400)
         self.assertEqual(self.cmd(token, "put", value="a" * 3000)[0], 413)
         self.assertEqual(self.api("session", {}, headers={"Sec-Fetch-Site": "cross-site"})[0], 403)
+
+    def test_native_engine_trace(self):
+        token = self.new()
+        self.assertEqual(self.cmd(token, "put", value="user-session")[0], 200)
+        status, result = self.api("inspect", {}, token)
+        self.assertEqual(status, 200)
+        self.assertEqual(result["schema"], 1)
+        self.assertEqual(result["remaining"], 67)
+        ids = ["empty", "write", "flush", "overwrite", "second-flush", "delete",
+               "before-compaction", "compaction", "reopen", "crash"]
+        self.assertEqual([stage["id"] for stage in result["stages"]], ids)
+        s = {stage["id"]: stage for stage in result["stages"]}
+        self.assertEqual(s["empty"]["walBytes"], 0)
+        self.assertGreater(s["write"]["walBytes"], 0)
+        self.assertEqual(s["write"]["memtableEntries"], 2)
+        self.assertEqual(s["write"]["tables"], [])
+        self.assertEqual(s["flush"]["walBytes"], 0)
+        self.assertEqual(s["flush"]["memtableEntries"], 0)
+        first_rows = s["flush"]["tables"][0]["rows"]
+        self.assertEqual([r["key"] for r in first_rows], ["moon", "planet"])
+        self.assertEqual([r["lsn"] for r in first_rows], [2, 1])
+        self.assertEqual(s["overwrite"]["reads"]["planet"], "Jupiter")
+        self.assertEqual(s["overwrite"]["tables"][0]["rows"][1]["value"], "Saturn")
+        self.assertIsNone(s["delete"]["reads"]["moon"])
+        before = s["before-compaction"]["tables"]
+        self.assertEqual(len(before), 3)
+        self.assertEqual(sum(len(t["rows"]) for t in before), 5)
+        self.assertTrue(before[0]["rows"][0]["tombstone"])
+        after = s["compaction"]["tables"]
+        self.assertEqual(len(after), 1)
+        self.assertEqual([r["key"] for r in after[0]["rows"]], ["planet", "star"])
+        high = after[0]["watermark"]
+        self.assertGreater(high, max(r["lsn"] for r in after[0]["rows"]))
+        self.assertEqual(s["reopen"]["nextLsn"], high + 1)
+        self.assertEqual(s["reopen"]["tables"], after)
+        self.assertEqual(s["reopen"]["reads"]["planet"], "Jupiter")
+        self.assertIsNone(s["reopen"]["reads"]["moon"])
+        self.assertEqual(s["crash"]["reads"]["ticket"], "confirmed")
+        self.assertEqual(s["crash"]["tables"], [])
+        self.assertEqual(s["crash"]["memtableEntries"], 1)
+        self.assertGreater(s["crash"]["walBytes"], 0)
+        self.assertEqual(self.cmd(token, "get")[1]["value"], "user-session")
 
     def test_recovery_uses_command_budget(self):
         token = self.new()

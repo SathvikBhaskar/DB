@@ -5,6 +5,11 @@ calls the same `ignis` executable that the command-line demo uses. Each
 command opens the database in a new process, so neither a JS simulation nor a
 long-running process's memory can make the reopen demo pass.
 
+- **Engine Inspector:** Ten real C++ storage snapshots, from write and
+  checkpoint through tombstones, full compaction, and reopen. Disk cards are
+  decoded with the native SSTable reader; their active set comes from the
+  manifest. A separate subprocess exits without cleanup after an acknowledged
+  write so you can observe WAL replay without any sorted tables.
 - **Console:** Put, Get, Delete, and Flush in your temporary session.
 - **Recovery walkthrough:** See Saturn after a write, Jupiter after an
   overwrite and flush, and no key after a deletion. The walkthrough runs in
@@ -34,8 +39,8 @@ root directory at the repository root. Set the Dockerfile path to
 `./Dockerfile` and the health-check path to `/healthz`. No build or start
 command overrides, environment secrets, or persistent disk are needed. The
 image binds to the platform's `PORT`. Use a single instance; session state is
-local to it. If a previous service was configured as a Static Site, create a
+local to it. The image includes both the CLI and the native inspection runner. If a previous service was configured as a Static Site, create a
 Docker Web Service instead. Do not repurpose the EasyPDF service.
 
-After deployment, open the service URL, run the recovery demo and confirm the
-three results, then add the verified link to the repo's About section.
+After deployment, open the service URL, run the Engine Inspector, and verify
+that the compaction, reopen, and process-exit steps render correctly.

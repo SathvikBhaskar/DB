@@ -8,12 +8,15 @@ The interesting problem is not storing a key. It is making sure the **latest
 value or deletion survives reopening**, even when a write or checkpoint was
 interrupted.
 
-[Try the live playground](https://ignis-playground.onrender.com/) · [Run the CLI demo](#run-the-demo) · [Read the architecture](docs/architecture.md) · [Linux CI](https://github.com/SathvikBhaskar/DB/actions/workflows/linux.yml)
+[Explore the live Engine Inspector](https://ignis-playground.onrender.com/) · [Run the CLI demo](#run-the-demo) · [Read the architecture](docs/architecture.md) · [Linux CI](https://github.com/SathvikBhaskar/DB/actions/workflows/linux.yml)
 
 ## Browser playground
 
 Try Put, Get, Delete, and Flush in the [live Ignis Playground](https://ignis-playground.onrender.com/).
-The guided walkthrough uses the real C++ engine to show what survives reopening.
+The **Engine Inspector** shows ten real C++ snapshots: WAL and memtable state,
+sorted table contents, Bloom probes, tombstones, before/after compaction, and
+the sequence watermark that survives reopening. A separate sample demonstrates
+WAL replay after abrupt process exit, without claiming power-loss validation.
 The free Render service may take a minute to wake up. Sessions are temporary;
 use sample data only. [Local setup and deployment](playground/README.md).
 

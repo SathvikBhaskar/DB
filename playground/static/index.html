@@ -8,21 +8,59 @@
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/app.css">
   <script src="/app.js" defer></script>
+  <script src="/inspector.js" defer></script>
 </head>
 <body>
   <main>
     <header class="site-header">
       <a class="brand" href="/" aria-label="Ignis Playground home"><span class="mark">i.</span> IGNIS / LAB</a>
-      <a href="https://github.com/SathvikBhaskar/DB">Source on GitHub ↗</a>
+      <nav aria-label="Section links"><a href="#console-title">Console</a> <a href="https://github.com/SathvikBhaskar/DB">Source on GitHub ↗</a></nav>
     </header>
     <section class="hero">
       <p class="tag">C++20 <span>/</span> LSM STORAGE ENGINE</p>
       <h1>Ignis Playground</h1>
-      <p>Write a value. Close the engine. See what survives.</p>
+      <p>Follow a write from the log to a sorted table, then see what compaction and recovery actually preserve.</p>
+    </section>
+    <section class="panel inspector" aria-labelledby="inspector-title">
+      <div class="section-heading"><span>01</span><h2 id="inspector-title">Engine Inspector</h2></div>
+      <p>This walkthrough runs the native C++ engine on a fresh sample database and captures real storage snapshots. Step through them at your own pace.</p>
+      <button type="button" id="start-inspector" class="primary">Run the engine trace</button>
+      <p id="inspector-status" role="status" aria-live="polite"></p>
+      <div id="trace" hidden>
+        <nav id="stage-list" aria-label="Trace steps"></nav>
+        <div class="flow" aria-label="Storage pipeline">
+          <span data-layer="wal"><b>WAL</b>Log on disk</span>
+          <span data-layer="mem"><b>Memtable</b>Sorted in memory</span>
+          <span data-layer="sst"><b>SSTables</b>Sorted files</span>
+          <span data-layer="manifest"><b>Manifest</b>Active file set</span>
+        </div>
+        <div id="trace-stage" tabindex="-1">
+          <div class="stage-head"><p class="tag" id="stage-count"></p><h3 id="stage-title"></h3></div>
+          <p id="stage-explanation"></p>
+          <p id="stage-proof" class="proof"></p>
+          <div class="metrics" id="metrics" aria-label="Measured engine state"></div>
+          <div class="trace-grid">
+            <div>
+              <h4>Actual GET results</h4>
+              <div id="trace-reads" class="trace-reads"></div>
+            </div>
+            <div>
+              <h4>Manifest-selected tables</h4>
+              <p class="small">Newest first · rows decoded from actual SSTables · LSN is the write's sequence number.</p>
+              <div id="trace-tables"></div>
+            </div>
+          </div>
+          <div id="stage-links" class="stage-links"></div>
+        </div>
+        <div class="trace-controls">
+          <button type="button" id="previous-stage">← Previous</button>
+          <button type="button" class="primary" id="next-stage">Next →</button>
+        </div>
+      </div>
     </section>
     <div class="columns">
       <section class="panel" aria-labelledby="console-title">
-        <div class="section-heading"><span>01</span><h2 id="console-title">Key-value console</h2></div>
+        <div class="section-heading"><span>02</span><h2 id="console-title">Key-value console</h2></div>
         <p>Each command starts a fresh Ignis process and reopens the same temporary database.</p>
         <form id="commands">
           <div class="fields">
@@ -40,13 +78,20 @@
         <p class="small">Flush writes the current in-memory table to disk. Use sample data only.</p>
       </section>
       <section class="panel" aria-labelledby="recovery-title">
-        <div class="section-heading"><span>02</span><h2 id="recovery-title">Recovery walkthrough</h2></div>
+        <div class="section-heading"><span>03</span><h2 id="recovery-title">Recovery walkthrough</h2></div>
         <p>Watch a write, an overwrite, and a deletion survive separate reopen calls. This uses a separate database and leaves your keys alone.</p>
         <button type="button" id="run-recovery" class="primary">Run recovery demo</button>
         <div id="recovery-status" role="status" aria-live="polite"></div>
         <ol id="recovery-steps" aria-label="Recovery results"></ol>
       </section>
     </div>
+    <section class="panel internals" aria-labelledby="internals-title">
+      <h2 id="internals-title">Design notes</h2>
+      <details><summary>Why write to a log before updating memory?</summary><p>A synchronous command waits for the write-ahead log batch to reach <code>fsync</code> before publishing to the memtable. On startup, Ignis validates and replays the log. The trace uses synchronous writes and does not benchmark the asynchronous path.</p></details>
+      <details><summary>How does a lookup choose the newest value?</summary><p>Ignis checks the memtable, then immutable tables newest first. A Bloom negative skips that table’s index lookup; a positive only means “possibly present.” The sorted index locates matching entries. A tombstone stops the lookup instead of falling back to an older value.</p></details>
+      <details><summary>Why is compaction more than merging files?</summary><p>Ignis uses a heap to merge sorted inputs. For each key the highest sequence wins. It removes shadowed versions and, when merging the full active set, drops tombstones and the old values they shadow. It syncs the output and publishes a replacement manifest before removing the inputs. The output still carries the highest input sequence, even when its row was discarded.</p></details>
+      <details><summary>What does this demo not prove?</summary><p>The process-exit stage skips C++ cleanup after an acknowledged write; it is not a power-cut test. It is a single-node, embedded engine demo, not a production database. The inspector's probes are not an I/O or throughput benchmark.</p></details>
+    </section>
     <footer>
       <div class="session">
         <span id="session-info" aria-live="polite">Sessions are temporary and expire after 15 minutes.</span>

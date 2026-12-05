@@ -40,6 +40,7 @@ def field(body, name, limit):
 class Playground:
     def __init__(self, binary, root):
         self.binary = binary
+        self.inspector = str(Path(binary).with_name("ignis-inspect"))
         self.root = root
         self.sessions = {}
         self.next_sweep = 0
@@ -84,8 +85,8 @@ class Playground:
                 shutil.rmtree(directory)
                 del self.sessions[token]
                 return {"ok": True}
-            if route == "/api/recovery":
-                cost = 7
+            if route in ("/api/recovery", "/api/inspect"):
+                cost = 12 if route == "/api/inspect" else 7
                 ops = ()
             else:
                 operation = body.get("operation")
@@ -101,6 +102,15 @@ class Playground:
             session[1] -= cost
             if ops:
                 return {**self.command(directory, *ops), "remaining": session[1]}
+
+            if route == "/api/inspect":
+                with tempfile.TemporaryDirectory(dir=directory) as scratch:
+                    result = subprocess.run([self.inspector, scratch], capture_output=True,
+                                            timeout=6, check=False)
+                    if result.returncode != 0:
+                        raise DemoError(500, "The Engine Inspector could not complete the trace.")
+                    trace = json.loads(result.stdout)
+                    return {**trace, "remaining": session[1]}
 
             # Use a separate database: the guided demo never changes the visitor's keys.
             with tempfile.TemporaryDirectory(dir=directory) as scenario:
@@ -143,6 +153,7 @@ class Handler(BaseHTTPRequestHandler):
             "/": ("index.html", "text/html"),
             "/app.css": ("app.css", "text/css"),
             "/app.js": ("app.js", "text/javascript"),
+            "/inspector.js": ("inspector.js", "text/javascript"),
             "/favicon.svg": ("favicon.svg", "image/svg+xml"),
         }
         if self.path == "/healthz":
@@ -155,7 +166,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
-            if self.path not in ("/api/session", "/api/end", "/api/command", "/api/recovery"):
+            if self.path not in ("/api/session", "/api/end", "/api/command", "/api/recovery", "/api/inspect"):
                 raise DemoError(404, "Not found.")
             if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin"):
                 raise DemoError(403, "Open the playground directly.")
@@ -234,7 +245,8 @@ class Server(ThreadingHTTPServer):
 
 def main():
     binary = str(Path(os.environ.get("IGNIS_BINARY", "build/ignis")).resolve())
-    subprocess.run([binary, "--help"], check=True, capture_output=True, timeout=3)
+    for executable in (binary, str(Path(binary).with_name("ignis-inspect"))):
+        subprocess.run([executable, "--help"], check=True, capture_output=True, timeout=3)
     with tempfile.TemporaryDirectory(prefix="ignis-playground-") as storage:
         with Server((os.environ.get("HOST", "127.0.0.1"), int(os.environ.get("PORT", "8080"))),
                     Playground(binary, Path(storage))) as server:
