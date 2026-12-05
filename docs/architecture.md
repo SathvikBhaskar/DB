@@ -39,6 +39,10 @@ deletion marker stops a lookup from returning an older value.
 - Compaction keeps the newest value for each key, drops tombstones when all
   older tables they shadow are included, and publishes the complete replacement
   manifest in one rename. Old inputs are removed only after publication.
+  New v3 tables also store the highest input sequence, so a reopen cannot
+  reuse identifiers just because compaction discarded the latest tombstone.
+  This build reads existing v2 tables; older builds do not read the new v3
+  format, so keep a backup if you may need to downgrade.
 - Startup obtains the directory lock, validates the manifest and its tables,
   replays the WAL, and only then removes unreferenced tables. It can trim an
   incomplete final WAL record. It refuses a corrupt complete record, missing

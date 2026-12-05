@@ -1,3 +1,9 @@
+HISTORICAL DEVELOPMENT NOTES
+
+This log preserves early plans and observations. Raft, gRPC, and a network
+server/client were planned, not shipped. See README.md and docs/architecture.md
+for the current embedded storage engine and its verification scope.
+
 ================================================================================
   IGNIS — Distributed Fault-Tolerant KV Store
   Development Log

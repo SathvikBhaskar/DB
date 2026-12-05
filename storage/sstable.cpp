@@ -39,11 +39,11 @@ SSTableReader::SSTableReader(const std::string& path) : path_(path) {
     fileData_.assign(std::istreambuf_iterator<char>(file),
                      std::istreambuf_iterator<char>());
 
-    if (fileData_.size() < kSSTableHeaderSize) {
+    if (fileData_.size() < kSSTableLegacyHeaderSize) {
         throw std::runtime_error("SSTableReader: file too small for header: " + path);
     }
 
-    // Parse header (v2: 40 bytes)
+    // Parse the common v2/v3 header prefix.
     const uint8_t* h = fileData_.data();
     header_.magic       = readLE<uint64_t>(h);      h += 8;
     header_.version     = readLE<uint32_t>(h);      h += 4;
@@ -55,16 +55,27 @@ SSTableReader::SSTableReader(const std::string& path) : path_(path) {
     if (header_.magic != kSSTableMagic) {
         throw std::runtime_error("SSTableReader: invalid magic in file: " + path);
     }
-    if (header_.version != kSSTableVersion) {
+    if (header_.version != kSSTableVersion && header_.version != kSSTableLegacyVersion) {
         throw std::runtime_error("SSTableReader: unsupported version " +
                                  std::to_string(header_.version) + " in: " + path);
     }
 
-    if (header_.indexOffset < kSSTableHeaderSize ||
+    if (fileData_.size() < headerSize()) {
+        throw std::runtime_error("SSTableReader: truncated versioned header in " + path_);
+    }
+    header_.maxLSN = header_.version == kSSTableVersion
+        ? readLE<uint64_t>(fileData_.data() + kSSTableLegacyHeaderSize) : 0;
+    if (header_.indexOffset < headerSize() ||
         header_.bloomOffset < header_.indexOffset || header_.bloomOffset > fileData_.size()) {
         throw std::runtime_error("SSTableReader: invalid block boundaries in " + path_);
     }
     loadIndex();
+    if (header_.version == kSSTableVersion) {
+        if (header_.maxLSN < maxLSN_ || header_.maxLSN == std::numeric_limits<uint64_t>::max()) {
+            throw std::runtime_error("SSTableReader: invalid sequence watermark in " + path_);
+        }
+        maxLSN_ = header_.maxLSN;
+    }
     loadBloom();
     for (const auto& item : index_) {
         if (!bloom_->mightContain(item.key)) {
@@ -105,12 +116,16 @@ SSTableReader& SSTableReader::operator=(SSTableReader&& other) noexcept {
 // Load Index Block
 // ══════════════════════════════════════════════
 
+size_t SSTableReader::headerSize() const {
+    return header_.version == kSSTableVersion ? kSSTableHeaderSize : kSSTableLegacyHeaderSize;
+}
+
 void SSTableReader::loadIndex() {
     constexpr size_t indexEntryHeader = 4 + 8;
     constexpr size_t dataEntryHeader = 4 + 4 + 8 + 1;
     const auto end = static_cast<size_t>(header_.bloomOffset);
     size_t pos = static_cast<size_t>(header_.indexOffset);
-    size_t dataPos = kSSTableHeaderSize;
+    size_t dataPos = headerSize();
     if (header_.entryCount > (end - pos) / indexEntryHeader ||
         header_.entryCount > (pos - dataPos) / dataEntryHeader) {
         throw std::runtime_error("SSTableReader: invalid entry count in " + path_);
@@ -171,7 +186,7 @@ void SSTableReader::loadBloom() {
 SSTableEntry SSTableReader::readEntry(uint64_t offset) const {
     constexpr size_t entryHeader = 4 + 4 + 8 + 1;
     const auto end = static_cast<size_t>(header_.indexOffset);
-    if (offset < kSSTableHeaderSize || offset > end || end - offset < entryHeader) {
+    if (offset < headerSize() || offset > end || end - offset < entryHeader) {
         throw std::runtime_error("SSTableReader: invalid data entry offset in " + path_);
     }
     const auto pos = static_cast<size_t>(offset);

@@ -60,3 +60,7 @@ offer the same durability.
 
 **Scope:** A single-node learning project, not a distributed database or a
 production storage engine. It does not claim power-loss certification.
+
+## License
+
+[MIT](LICENSE)

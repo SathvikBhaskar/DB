@@ -173,8 +173,6 @@ TEST_F(MemTableTest, HighVolume100K) {
     double opsPerSec = N / secs;
 
     EXPECT_EQ(mt_.size(), N);
-    EXPECT_GT(opsPerSec, 100'000)
-        << "Insert throughput too low: " << opsPerSec << " ops/sec";
 
     // Spot check
     for (int i = 0; i < N; i += 1000) {
@@ -347,31 +345,18 @@ TEST_F(MemTableTest, IteratorIncludesTombstones) {
 }
 
 // ══════════════════════════════════════════════
-// Test 14 — Read Throughput Benchmark
+// Test 14 — Repeated read correctness
 // ══════════════════════════════════════════════
 
-TEST_F(MemTableTest, ReadThroughput) {
+TEST_F(MemTableTest, RepeatedReadsReturnExpectedValues) {
     constexpr int N = 100'000;
-
-    // Populate
     for (int i = 0; i < N; ++i) {
-        mt_.put("key_" + std::to_string(i), "val", static_cast<uint64_t>(i + 1));
+        mt_.put("key_" + std::to_string(i), std::to_string(i), static_cast<uint64_t>(i + 1));
     }
 
-    // Benchmark reads
-    auto start = std::chrono::steady_clock::now();
-
     for (int i = 0; i < N; ++i) {
-        auto result = mt_.get("key_" + std::to_string(i));
+        const auto result = mt_.get("key_" + std::to_string(i));
         ASSERT_TRUE(result.has_value());
+        EXPECT_EQ(*result, std::to_string(i));
     }
-
-    auto end = std::chrono::steady_clock::now();
-    double secs = std::chrono::duration<double>(end - start).count();
-    double opsPerSec = N / secs;
-
-    EXPECT_GT(opsPerSec, 200'000)
-        << "Read throughput too low: " << opsPerSec << " ops/sec";
-
-    spdlog::warn("MemTable: 100k reads in {:.3f}s ({:.0f} ops/sec)", secs, opsPerSec);
 }

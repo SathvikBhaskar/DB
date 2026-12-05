@@ -2,8 +2,10 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 #include "storage/bloom.h"
@@ -43,12 +45,16 @@ void writeToFd(int fd, const void* data, size_t len) {
 // SSTableBuilder
 // ══════════════════════════════════════════════
 
-SSTableBuilder::SSTableBuilder(const std::string& path, uint64_t expectedEntries)
-    : path_(path), bloom_(expectedEntries > 0 ? expectedEntries : 1) {
+SSTableBuilder::SSTableBuilder(const std::string& path, uint64_t expectedEntries,
+                               uint64_t inheritedMaxLSN)
+    : path_(path), bloom_(expectedEntries > 0 ? expectedEntries : 1), maxLSN_(inheritedMaxLSN) {
+    if (maxLSN_ == std::numeric_limits<uint64_t>::max()) {
+        throw std::invalid_argument("SSTableBuilder: invalid inherited sequence");
+    }
     fd_ = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd_ < 0) throw std::runtime_error("SSTableBuilder: cannot create file: " + path);
 
-    // Write placeholder header (v2: 40 bytes)
+    // Write placeholder header (v3: 48 bytes)
     uint8_t zeros[kSSTableHeaderSize] = {};
     try {
         writeToFd(fd_, zeros, kSSTableHeaderSize);
@@ -70,6 +76,9 @@ SSTableBuilder::~SSTableBuilder() {
 void SSTableBuilder::add(std::string_view key, std::string_view value,
                           uint64_t lsn, bool tombstone) {
     if (finished_) throw std::logic_error("SSTableBuilder: table is already finished");
+    if (lsn == std::numeric_limits<uint64_t>::max()) {
+        throw std::invalid_argument("SSTableBuilder: invalid entry sequence");
+    }
     if (!index_.empty() && index_.back().key >= key) {
         throw std::invalid_argument("SSTableBuilder: keys must be unique and ascending");
     }
@@ -98,6 +107,7 @@ void SSTableBuilder::add(std::string_view key, std::string_view value,
     writeToFd(fd_, buf.data(), buf.size());
     currentOffset_ += entrySize;
     ++entryCount_;
+    maxLSN_ = std::max(maxLSN_, lsn);
 }
 
 // ──────────────────────────────────────────────
@@ -141,7 +151,7 @@ void SSTableBuilder::finish() {
         writeToFd(fd_, bits.data(), bits.size());
     }
 
-    // ── Seek back and overwrite header (v2: 40 bytes) ──
+    // ── Seek back and overwrite header (v3: 48 bytes) ──
     if (::lseek(fd_, 0, SEEK_SET) < 0) {
         throw std::runtime_error("SSTableBuilder: lseek failed");
     }
@@ -154,7 +164,8 @@ void SSTableBuilder::finish() {
     writeLE(h, entryCount_);               h += 8;
     writeLE(h, indexOffset);               h += 8;
     writeLE(h, bloomOffset);               h += 8;
-    writeLE<uint32_t>(h, 0);               // reserved
+    writeLE<uint32_t>(h, 0);               h += 4;
+    writeLE(h, maxLSN_);
 
     writeToFd(fd_, header, kSSTableHeaderSize);
 

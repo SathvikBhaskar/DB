@@ -21,13 +21,15 @@ namespace ignis {
 //   | Index Block           |
 //   | Bloom Block           |
 //
-// Header (40 bytes, fixed):
+// Header (48 bytes in v3; 40 bytes in v2):
 //   Magic       (8B) = "SSTABLE\0"
-//   Version     (4B) = 2
+//   Version     (4B) = 3 (readers also accept 2)
 //   EntryCount  (8B)
 //   IndexOffset (8B)
-//   BloomOffset (8B)   <- NEW in v2
+//   BloomOffset (8B)
 //   Reserved    (4B) = 0
+//   MaxLSN      (8B, v3 only) = highest sequence persisted by this table,
+//               including records discarded by compaction.
 //
 // Data Block entry:
 //   KeySize    (4B)
@@ -48,8 +50,10 @@ namespace ignis {
 // ══════════════════════════════════════════════
 
 static constexpr uint64_t kSSTableMagic    = 0x0053535441424C45ULL;
-static constexpr uint32_t kSSTableVersion  = 2;
-static constexpr size_t   kSSTableHeaderSize = 40;
+static constexpr uint32_t kSSTableLegacyVersion = 2;
+static constexpr uint32_t kSSTableVersion = 3;
+static constexpr size_t kSSTableLegacyHeaderSize = 40;
+static constexpr size_t kSSTableHeaderSize = 48;
 
 struct SSTableHeader {
     uint64_t magic;
@@ -58,6 +62,7 @@ struct SSTableHeader {
     uint64_t indexOffset;
     uint64_t bloomOffset;
     uint32_t reserved;
+    uint64_t maxLSN;
 };
 
 // ──────────────────────────────────────────────
@@ -114,6 +119,7 @@ public:
     [[nodiscard]] uint64_t maxLSN() const { return maxLSN_; }
 
 private:
+    [[nodiscard]] size_t headerSize() const;
     void loadIndex();
     void loadBloom();
     [[nodiscard]] SSTableEntry readEntry(uint64_t offset) const;

@@ -29,7 +29,9 @@ class SSTableBuilder {
 public:
     // path: output file path
     // expectedEntries: hint for bloom filter sizing (use memtable.size())
-    explicit SSTableBuilder(const std::string& path, uint64_t expectedEntries = 1000);
+    // inheritedMaxLSN: retain the sequence watermark of compacted input tables.
+    explicit SSTableBuilder(const std::string& path, uint64_t expectedEntries = 1000,
+                            uint64_t inheritedMaxLSN = 0);
     ~SSTableBuilder();
 
     SSTableBuilder(const SSTableBuilder&) = delete;
@@ -56,6 +58,7 @@ private:
     uint64_t currentOffset_ = 0;
     std::vector<IndexEntry> index_;
     BloomFilter bloom_;
+    uint64_t maxLSN_ = 0;
     bool finished_ = false;
 };
 

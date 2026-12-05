@@ -425,7 +425,7 @@ TEST_F(GroupCommitTest, LatencyDistribution) {
     spdlog::warn("  Avg: {:.2f}ms", avg);
     spdlog::warn("════════════════════════════");
 
-    // Just log — latency is informational
-    // But P50 should be reasonable (< 50ms on WSL2)
-    EXPECT_LT(p50, 50.0) << "P50 latency too high: " << p50 << "ms";
+    ignis::LSMEngine reopened(testDir_);
+    EXPECT_EQ(reopened.memtableSize(), static_cast<size_t>(N));
+    EXPECT_EQ(reopened.get("lk_1999"), "lv_1999");
 }

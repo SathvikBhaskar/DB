@@ -311,15 +311,18 @@ void LSMEngine::compactLevel0Locked() try {
 
     // ── Count total entries for bloom pre-sizing ──
     uint64_t totalEntries = 0;
+    uint64_t highestInputLSN = 0;
     for (const auto& sst : sstables_) {
         totalEntries += sst->entryCount();
+        highestInputLSN = std::max(highestInputLSN, sst->maxLSN());
     }
 
     // ── Build output SSTable ──
     std::string outputPath = nextSSTablePath();
     std::string outputFilename = fs::path(outputPath).filename().string();
 
-    SSTableBuilder builder(outputPath, totalEntries);
+    // Dropping the newest tombstone must not roll back the next sequence on reopen.
+    SSTableBuilder builder(outputPath, totalEntries, highestInputLSN);
 
     std::string lastKey;
     bool firstKey = true;
