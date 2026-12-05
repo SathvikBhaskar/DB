@@ -8,13 +8,14 @@ The interesting problem is not storing a key. It is making sure the **latest
 value or deletion survives reopening**, even when a write or checkpoint was
 interrupted.
 
-[Run the demo](#run-the-demo) · [Read the architecture](docs/architecture.md) · [Linux CI](https://github.com/SathvikBhaskar/DB/actions/workflows/linux.yml)
+[Try the live playground](https://ignis-playground.onrender.com/) · [Run the CLI demo](#run-the-demo) · [Read the architecture](docs/architecture.md) · [Linux CI](https://github.com/SathvikBhaskar/DB/actions/workflows/linux.yml)
 
 ## Browser playground
 
-[Run or deploy the Ignis Playground](playground/README.md) to try Put, Get,
-Delete, and Flush through a web UI backed by the real C++ engine. The guided
-walkthrough shows what survives reopening.
+Try Put, Get, Delete, and Flush in the [live Ignis Playground](https://ignis-playground.onrender.com/).
+The guided walkthrough uses the real C++ engine to show what survives reopening.
+The free Render service may take a minute to wake up. Sessions are temporary;
+use sample data only. [Local setup and deployment](playground/README.md).
 
 ## Run the demo
 
