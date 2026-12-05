@@ -278,10 +278,7 @@ TEST_F(CompactionTest, CrashAfterManifestBeforeDelete) {
 
         // Update manifest: add new, remove old
         ignis::Manifest manifest(testDir_ + "/MANIFEST");
-        manifest.addSSTable("sst_000004.sst");
-        manifest.removeSSTable("sst_000001.sst");
-        manifest.removeSSTable("sst_000002.sst");
-        manifest.removeSSTable("sst_000003.sst");
+        manifest.replaceActiveSet({"sst_000004.sst"});
 
         // Old files still exist (simulated crash before delete)
         ASSERT_TRUE(fs::exists(testDir_ + "/sst_000001.sst"));
@@ -535,4 +532,32 @@ TEST_F(CompactionTest, SequentialCompactions) {
         ASSERT_TRUE(r2.has_value());
         EXPECT_EQ(*r2, "r2_v");
     }
+}
+
+TEST_F(CompactionTest, SnapshotKeepsDeleteWhenObsoleteInputsRemainOnDisk) {
+    const auto oldTable = testDir_ + "/sst_000001.sst";
+    const auto tombstoneTable = testDir_ + "/sst_000002.sst";
+    const auto replacement = testDir_ + "/sst_000003.sst";
+    {
+        ignis::LSMEngine engine(testDir_, 0);
+        engine.put("deleted-key", "stale-value");
+        engine.flushMemTable();
+        engine.remove("deleted-key");
+        engine.flushMemTable();
+    }
+    {
+        // Model the completed replacement metadata before old-file cleanup.
+        ignis::SSTableBuilder builder(replacement, 0);
+        builder.finish();
+        ignis::Manifest::fsyncDirectory(testDir_);
+        ignis::Manifest manifest(testDir_ + "/MANIFEST");
+        manifest.replaceActiveSet({"sst_000003.sst"});
+        ASSERT_TRUE(fs::exists(oldTable));
+        ASSERT_TRUE(fs::exists(tombstoneTable));
+    }
+    ignis::LSMEngine reopened(testDir_, 0);
+    EXPECT_FALSE(reopened.get("deleted-key").has_value());
+    EXPECT_FALSE(fs::exists(oldTable));
+    EXPECT_FALSE(fs::exists(tombstoneTable));
+    EXPECT_EQ(reopened.sstableCount(), 1U);
 }

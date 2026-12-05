@@ -2,6 +2,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <cerrno>
 #include <cstring>
 #include <stdexcept>
 
@@ -30,6 +31,7 @@ void writeToFd(int fd, const void* data, size_t len) {
     size_t written = 0;
     while (written < len) {
         ssize_t n = ::write(fd, ptr + written, len - written);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) throw std::runtime_error("SSTableBuilder: write failed");
         written += static_cast<size_t>(n);
     }
@@ -147,7 +149,12 @@ void SSTableBuilder::finish() {
     writeToFd(fd_, header, kSSTableHeaderSize);
 
     // ── fsync ──
-    ::fsync(fd_);
+    int syncResult;
+    do { syncResult = ::fsync(fd_); } while (syncResult < 0 && errno == EINTR);
+    if (syncResult < 0) {
+        throw std::runtime_error("SSTableBuilder: fsync failed: " +
+                                 std::string(std::strerror(errno)));
+    }
 
     spdlog::debug("SSTableBuilder: finished '{}' — {} entries, indexOffset={}, bloomOffset={}",
                   path_, entryCount_, indexOffset, bloomOffset);

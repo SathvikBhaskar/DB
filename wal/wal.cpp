@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
+#include <utility>
 
 // POSIX I/O
 #include <fcntl.h>
@@ -19,7 +20,6 @@ namespace ignis {
 // ══════════════════════════════════════════════
 
 uint32_t CRC32::table_[256] = {};
-bool CRC32::table_initialized_ = false;
 
 void CRC32::initTable() {
     for (uint32_t i = 0; i < 256; ++i) {
@@ -33,13 +33,11 @@ void CRC32::initTable() {
         }
         table_[i] = crc;
     }
-    table_initialized_ = true;
 }
 
 CRC32::CRC32() : crc_(0xFFFFFFFF) {
-    if (!table_initialized_) {
-        initTable();
-    }
+    static std::once_flag initialized;
+    std::call_once(initialized, &CRC32::initTable);
 }
 
 void CRC32::update(const void* data, size_t len) {
@@ -109,14 +107,23 @@ uint64_t readU64(const std::vector<uint8_t>& buf, size_t offset) {
     return val;
 }
 
+void syncFd(int fd) {
+    int result;
+    do { result = ::fsync(fd); } while (result < 0 && errno == EINTR);
+    if (result < 0) {
+        throw std::runtime_error("WAL: fsync failed: " + std::string(std::strerror(errno)));
+    }
+}
+
 }  // anonymous namespace
 
 // ══════════════════════════════════════════════
 // WAL Implementation
 // ══════════════════════════════════════════════
 
-WAL::WAL(const std::string& path, int batchWindowMs)
-    : path_(path), fd_(-1), batchWindowMs_(batchWindowMs) {
+WAL::WAL(const std::string& path, int batchWindowMs, SyncFile syncFile)
+    : path_(path), fd_(-1), batchWindowMs_(batchWindowMs),
+      syncFile_(syncFile ? std::move(syncFile) : SyncFile(syncFd)) {
     fd_ = ::open(path.c_str(), O_CREAT | O_RDWR | O_APPEND, 0644);
     if (fd_ < 0) {
         throw std::runtime_error("WAL: failed to open file '" + path + "': " + std::strerror(errno));
@@ -124,7 +131,12 @@ WAL::WAL(const std::string& path, int batchWindowMs)
     spdlog::info("WAL: opened '{}' (fd={}, batchWindow={}ms)", path, fd_, batchWindowMs_);
 
     // Start the group commit worker thread
-    worker_ = std::thread(&WAL::workerLoop, this);
+    try {
+        worker_ = std::thread(&WAL::workerLoop, this);
+    } catch (...) {
+        ::close(fd_);
+        throw;
+    }
     spdlog::info("WAL: group commit worker started");
 }
 
@@ -162,12 +174,13 @@ void WAL::appendAsync(const LogRecord& rec, bool sync) {
 
     {
         std::lock_guard<std::mutex> lock(mtx_);
+        if (failure_) std::rethrow_exception(failure_);
         queue_.push_back(op);
     }
     cv_.notify_one();
 
     if (sync) {
-        fut.wait();  // Block until batch fsync completes
+        fut.get();  // Wait for fsync and propagate the worker's I/O error.
     }
 }
 
@@ -214,6 +227,7 @@ void WAL::workerLoop() {
                 break;
             }
 
+            writing_ = true;
             // Drain whatever is currently in the queue
             while (!queue_.empty() && batch.size() < WAL_MAX_BATCH) {
                 batch.push_back(std::move(queue_.front()));
@@ -245,46 +259,35 @@ void WAL::workerLoop() {
             }
         }
 
-        if (batch.empty()) {
-            continue;
-        }
-
-        // ── Phase 2: Write all records (no fsync yet) ──
-        for (const auto& op : batch) {
-            writeRecord(op->record);
-        }
-
-        // ── Phase 3: Single fsync for entire batch ──
-        if (::fsync(fd_) != 0) {
-            // Fatal: fsync failure means we can't guarantee durability
-            spdlog::error("WAL: fsync failed in worker: {}", std::strerror(errno));
-            // Still notify all waiters to avoid deadlock, but they'll get the error
-            for (auto& op : batch) {
-                try {
-                    op->done.set_exception(std::make_exception_ptr(
-                        std::runtime_error("WAL: fsync failed")));
-                } catch (...) {
-                    // promise may have no associated future (async mode)
-                }
+        try {
+            for (const auto& op : batch) writeRecord(op->record);
+            syncFile_(fd_);
+        } catch (...) {
+            const auto error = std::current_exception();
+            std::deque<std::shared_ptr<PendingOp>> abandoned;
+            {
+                std::lock_guard<std::mutex> lock(mtx_);
+                failure_ = error;
+                writing_ = false;
+                abandoned.swap(queue_);
             }
-            continue;
+            for (const auto& op : batch) op->done.set_exception(error);
+            for (const auto& op : abandoned) op->done.set_exception(error);
+            drained_.notify_all();
+            spdlog::error("WAL: background write or sync failed; reopen required");
+            return;
         }
 
-        // ── Phase 4: Notify all producers ──
-        for (auto& op : batch) {
-            try {
-                op->done.set_value();
-            } catch (const std::future_error&) {
-                // Async mode: no future was obtained, promise abandoned — safe to ignore
-            }
-        }
-
-        // ── Stats ──
         totalFsyncs_.fetch_add(1, std::memory_order_relaxed);
         totalBatches_.fetch_add(1, std::memory_order_relaxed);
         totalRecordsWritten_.fetch_add(batch.size(), std::memory_order_relaxed);
 
-        spdlog::debug("WAL: batch committed — {} records, 1 fsync", batch.size());
+        for (const auto& op : batch) op->done.set_value();
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            writing_ = false;
+        }
+        drained_.notify_all();
     }
 
     spdlog::info("WAL: worker thread exiting");
@@ -297,49 +300,42 @@ void WAL::workerLoop() {
 void WAL::writeRecord(const LogRecord& rec) {
     auto buf = serializeRecord(rec.lsn, rec.type, rec.key, rec.value);
 
-    ssize_t written = ::write(fd_, buf.data(), buf.size());
-    if (written < 0 || static_cast<size_t>(written) != buf.size()) {
-        throw std::runtime_error("WAL: write failed: " + std::string(std::strerror(errno)));
+    size_t written = 0;
+    while (written < buf.size()) {
+        const ssize_t count = ::write(fd_, buf.data() + written, buf.size() - written);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) {
+            throw std::runtime_error("WAL: write failed: " + std::string(std::strerror(errno)));
+        }
+        written += static_cast<size_t>(count);
     }
 
     spdlog::debug("WAL: wrote LSN={} type={} key='{}' ({} bytes)", rec.lsn,
                   static_cast<int>(rec.type), rec.key, buf.size());
 }
 
+void WAL::waitForIdle(std::unique_lock<std::mutex>& lock) {
+    drained_.wait(lock, [this] { return failure_ || (queue_.empty() && !writing_); });
+    if (failure_) std::rethrow_exception(failure_);
+}
+
 void WAL::flush() {
-    if (::fsync(fd_) != 0) {
-        throw std::runtime_error("WAL: fsync failed: " + std::string(std::strerror(errno)));
-    }
+    std::unique_lock<std::mutex> lock(mtx_);
+    waitForIdle(lock);
 }
 
 void WAL::truncate() {
-    // Drain any pending ops first — we must ensure all queued writes are flushed
-    // before truncating. We do this by enqueuing a sync marker and waiting.
-    {
-        LogRecord marker;
-        marker.lsn = 0;
-        marker.type = LogRecordType::PUT;
-        marker.key = "";
-        marker.value = "";
-        // We don't actually write a marker — we just drain by waiting
-        // for queue to empty. Use a condition approach instead.
-    }
-
-    // Simpler: wait for queue to drain
-    while (true) {
-        {
-            std::lock_guard<std::mutex> lock(mtx_);
-            if (queue_.empty()) break;
+    std::unique_lock<std::mutex> lock(mtx_);
+    waitForIdle(lock);
+    try {
+        if (::ftruncate(fd_, 0) != 0) {
+            throw std::runtime_error("WAL: truncate failed: " + std::string(std::strerror(errno)));
         }
-        std::this_thread::yield();
-    }
-
-    // Now truncate
-    if (::ftruncate(fd_, 0) != 0) {
-        throw std::runtime_error("WAL: truncate failed: " + std::string(std::strerror(errno)));
-    }
-    if (::lseek(fd_, 0, SEEK_SET) != 0) {
-        throw std::runtime_error("WAL: lseek after truncate failed: " + std::string(std::strerror(errno)));
+        syncFile_(fd_);
+    } catch (...) {
+        failure_ = std::current_exception();
+        drained_.notify_all();
+        throw;
     }
     spdlog::info("WAL: truncated '{}'", path_);
 }
@@ -380,6 +376,8 @@ std::vector<uint8_t> WAL::serializeRecord(uint64_t lsn, LogRecordType type,
 // ──────────────────────────────────────────────
 
 size_t WAL::replay(const std::function<void(const LogRecord&)>& callback) {
+    std::unique_lock<std::mutex> lock(mtx_);
+    waitForIdle(lock);
     size_t fsize = fileSize();
     if (fsize == 0) {
         spdlog::info("WAL: replay — file is empty, nothing to replay");
@@ -393,6 +391,7 @@ size_t WAL::replay(const std::function<void(const LogRecord&)>& callback) {
         throw std::runtime_error("WAL: pread failed: " + std::string(std::strerror(errno)));
     }
     data.resize(static_cast<size_t>(bytesRead));
+    lock.unlock();
 
     size_t offset = 0;
     size_t count = 0;

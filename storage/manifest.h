@@ -55,6 +55,9 @@ public:
     // Record that an SSTable was removed. Appends + fsyncs.
     void removeSSTable(std::string_view filename);
 
+    // Atomically publish a full active-set snapshot, using the existing record format.
+    void replaceActiveSet(const std::set<std::string>& filenames);
+
     // ── Read Operations ──
 
     // Replay manifest and return the set of active SSTable filenames.

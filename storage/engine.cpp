@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <queue>
 #include <regex>
+#include <stdexcept>
 
 #include "storage/sstable_builder.h"
 
@@ -55,6 +56,8 @@ LSMEngine::~LSMEngine() {
 // ══════════════════════════════════════════════
 
 void LSMEngine::put(std::string_view key, std::string_view value, bool sync) {
+    std::lock_guard guard(mutex_);
+    requireUsable();
     uint64_t lsn = nextLSN_.fetch_add(1, std::memory_order_relaxed);
 
     LogRecord rec;
@@ -69,6 +72,8 @@ void LSMEngine::put(std::string_view key, std::string_view value, bool sync) {
 }
 
 void LSMEngine::remove(std::string_view key, bool sync) {
+    std::lock_guard guard(mutex_);
+    requireUsable();
     uint64_t lsn = nextLSN_.fetch_add(1, std::memory_order_relaxed);
 
     LogRecord rec;
@@ -87,6 +92,8 @@ void LSMEngine::remove(std::string_view key, bool sync) {
 // ══════════════════════════════════════════════
 
 std::optional<std::string> LSMEngine::get(std::string_view key) const {
+    std::lock_guard guard(mutex_);
+    requireUsable();
     // 1. Check MemTable first
     auto memRec = memtable_.getRecord(key);
     if (memRec.has_value()) {
@@ -112,12 +119,37 @@ std::optional<std::string> LSMEngine::get(std::string_view key) const {
 
 void LSMEngine::maybeFlush() {
     if (memtable_.approximateMemoryUsage() >= MEMTABLE_FLUSH_THRESHOLD) {
-        flushMemTable();
+        flushMemTableLocked();
     }
 }
 
+void LSMEngine::requireUsable() const {
+    if (maintenanceFailed_) {
+        throw std::runtime_error("LSMEngine: maintenance failed; close and reopen the store");
+    }
+}
+
+size_t LSMEngine::memtableSize() const {
+    std::lock_guard guard(mutex_);
+    return memtable_.size();
+}
+
+size_t LSMEngine::sstableCount() const {
+    std::lock_guard guard(mutex_);
+    return sstables_.size();
+}
+
 void LSMEngine::flushMemTable() {
+    std::lock_guard guard(mutex_);
+    requireUsable();
+    flushMemTableLocked();
+}
+
+void LSMEngine::flushMemTableLocked() try {
     if (memtable_.empty()) return;
+
+    // A failed or still-active WAL batch must not be silently bypassed by a flush.
+    wal_.flush();
 
     std::string path = nextSSTablePath();
     std::string filename = fs::path(path).filename().string();
@@ -139,11 +171,11 @@ void LSMEngine::flushMemTable() {
     // ── Step 2: fsync directory (new file durable) ──
     Manifest::fsyncDirectory(dataDir_);
 
-    // ── Step 3: Record in manifest → fsync manifest ──
-    manifest_->addSSTable(filename);
-
-    // ── Step 4: Load the new SSTable reader ──
+    // Validate the new table before publishing the complete active set.
     auto reader = std::make_unique<SSTableReader>(path);
+    auto updated = manifest_->activeSet();
+    updated.insert(filename);
+    manifest_->replaceActiveSet(updated);
 
     // Insert at front (newest-first order)
     sstables_.insert(sstables_.begin(), std::move(reader));
@@ -156,6 +188,9 @@ void LSMEngine::flushMemTable() {
 
     // ── Step 6: Maybe trigger compaction ──
     maybeCompact();
+} catch (...) {
+    maintenanceFailed_ = true;
+    throw;
 }
 
 // ══════════════════════════════════════════════
@@ -164,7 +199,7 @@ void LSMEngine::flushMemTable() {
 
 void LSMEngine::maybeCompact() {
     if (sstables_.size() > L0_COMPACTION_THRESHOLD) {
-        compactLevel0();
+        compactLevel0Locked();
     }
 }
 
@@ -179,13 +214,18 @@ void LSMEngine::maybeCompact() {
 //   4. Write survivors to new SSTable via builder
 //
 // Crash-Safe Protocol:
-//   1. Build new SST (tmp name) → fsync file
-//   2. Rename to final name → fsync directory
-//   3. manifest.ADD(new) → manifest.REMOVE(old...) → fsync manifest
-//   4. Delete old files → fsync directory
+//   1. Write and sync the new SSTable and its directory entry.
+//   2. Atomically replace the manifest with the complete new active set.
+//   3. Only then remove the obsolete inputs.
 // ══════════════════════════════════════════════
 
 void LSMEngine::compactLevel0() {
+    std::lock_guard guard(mutex_);
+    requireUsable();
+    compactLevel0Locked();
+}
+
+void LSMEngine::compactLevel0Locked() try {
     if (sstables_.size() < 2) return;
 
     size_t inputCount = sstables_.size();
@@ -246,7 +286,7 @@ void LSMEngine::compactLevel0() {
     size_t droppedTombstones = 0;
 
     while (!heap.empty()) {
-        HeapNode top = std::move(const_cast<HeapNode&>(heap.top()));
+        HeapNode top = heap.top();
         heap.pop();
 
         // Advance the source SSTable cursor
@@ -291,26 +331,14 @@ void LSMEngine::compactLevel0() {
     // Step 1: fsync directory (new SSTable file is durable)
     Manifest::fsyncDirectory(dataDir_);
 
-    // Step 2: Manifest — ADD new, REMOVE old (atomic metadata transaction)
-    manifest_->addSSTable(outputFilename);
-
-    // Collect old filenames before clearing
-    std::vector<std::string> oldFilenames;
+    // Prepare all in-memory state before publishing. The old manifest remains
+    // authoritative until the rename; its tables are kept until the directory is synced.
     std::vector<std::string> oldPaths;
-    for (const auto& sst : sstables_) {
-        std::string fn = fs::path(sst->path()).filename().string();
-        oldFilenames.push_back(fn);
-        oldPaths.push_back(sst->path());
-    }
-
-    for (const auto& fn : oldFilenames) {
-        manifest_->removeSSTable(fn);
-    }
-
-    // Step 3: Swap SSTable list — replace all old with new
-    sstables_.clear();
-    auto newReader = std::make_unique<SSTableReader>(outputPath);
-    sstables_.push_back(std::move(newReader));
+    for (const auto& sst : sstables_) oldPaths.push_back(sst->path());
+    std::vector<std::unique_ptr<SSTableReader>> replacement;
+    replacement.push_back(std::make_unique<SSTableReader>(outputPath));
+    manifest_->replaceActiveSet({outputFilename});
+    sstables_.swap(replacement);
 
     // Step 4: Delete old SSTable files
     for (const auto& oldPath : oldPaths) {
@@ -323,6 +351,9 @@ void LSMEngine::compactLevel0() {
     spdlog::info("LSMEngine: compaction complete — {} inputs → 1 output "
                  "({} entries written, {} versions dropped, {} tombstones cleaned)",
                  inputCount, writtenEntries, droppedVersions, droppedTombstones);
+} catch (...) {
+    maintenanceFailed_ = true;
+    throw;
 }
 
 // ══════════════════════════════════════════════
@@ -489,6 +520,8 @@ void LSMEngine::cleanStrayFiles() {
 // ══════════════════════════════════════════════
 
 void LSMEngine::recover() {
+    std::lock_guard guard(mutex_);
+    requireUsable();
     spdlog::info("LSMEngine: starting recovery from WAL...");
 
     size_t count = wal_.replay([this](const LogRecord& rec) {

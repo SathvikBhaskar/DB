@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <future>
 #include <memory>
@@ -66,7 +67,6 @@ public:
 private:
     uint32_t crc_;
     static uint32_t table_[256];
-    static bool table_initialized_;
     static void initTable();
 };
 
@@ -83,7 +83,7 @@ struct PendingOp {
 //
 // Group commit model:
 //   Producers enqueue → Worker thread batches writes → single fsync → notify all
-//   10-50x throughput over per-write fsync.
+//   Batching amortizes fsync for callers of the WAL.
 // ──────────────────────────────────────────────
 
 // Group commit tuning defaults
@@ -94,7 +94,9 @@ class WAL {
 public:
     // Opens or creates the WAL file at `path`.
     // batchWindowMs: accumulation window for group commit (higher = more batching, higher latency)
-    explicit WAL(const std::string& path, int batchWindowMs = WAL_DEFAULT_BATCH_WINDOW_MS);
+    using SyncFile = std::function<void(int)>;  // Optional I/O hook for deterministic tests.
+    explicit WAL(const std::string& path, int batchWindowMs = WAL_DEFAULT_BATCH_WINDOW_MS,
+                 SyncFile syncFile = {});
     ~WAL();
 
     // Non-copyable, non-movable (owns file descriptor + thread)
@@ -114,7 +116,7 @@ public:
     void appendPut(uint64_t lsn, std::string_view key, std::string_view value);
     void appendDelete(uint64_t lsn, std::string_view key);
 
-    // Force fsync. Ensures all buffered data is written to durable storage.
+    // Wait for queued and in-flight writes and report any background I/O error.
     void flush();
 
     // ── Recovery ──
@@ -144,6 +146,7 @@ private:
 
     // Write a single serialized record to fd_ (no fsync)
     void writeRecord(const LogRecord& rec);
+    void waitForIdle(std::unique_lock<std::mutex>& lock);
 
     // Serialize a record into a byte buffer (including magic, CRC).
     static std::vector<uint8_t> serializeRecord(uint64_t lsn, LogRecordType type,
@@ -154,13 +157,17 @@ private:
 
     std::string path_;
     int fd_;  // File descriptor (POSIX)
-    int batchWindowMs_;  // Accumulation window for group commit
+    int batchWindowMs_;
+    SyncFile syncFile_;  // Accumulation window for group commit
 
     // ── Group commit machinery ──
     std::mutex mtx_;
     std::condition_variable cv_;
+    std::condition_variable drained_;
     std::deque<std::shared_ptr<PendingOp>> queue_;
     bool stop_ = false;
+    bool writing_ = false;
+    std::exception_ptr failure_;
     std::thread worker_;
 
     // ── Stats ──

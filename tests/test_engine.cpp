@@ -1,11 +1,13 @@
 #include <gtest/gtest.h>
 #include <spdlog/spdlog.h>
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "storage/engine.h"
@@ -402,4 +404,46 @@ TEST_F(EngineTest, WriteThroughput) {
         << "Durable write throughput critically low: " << opsPerSec << " ops/sec";
 
     spdlog::warn("LSMEngine: {} durable writes in {:.3f}s ({:.0f} ops/sec)", N, secs, opsPerSec);
+}
+
+TEST_F(EngineTest, ConcurrentCallsSurviveFlushAndReopen) {
+    constexpr int threads = 4;
+    constexpr int writes = 80;
+    auto key = [](int t, int i) { return std::to_string(t) + ":" + std::to_string(i); };
+    {
+        ignis::LSMEngine engine(testDir_, 0);
+        std::atomic<bool> start = false;
+        std::atomic<int> errors = 0;
+        std::vector<std::jthread> writers;
+        for (int t = 0; t < threads; ++t) {
+            writers.emplace_back([&, t] {
+                start.wait(false);
+                try {
+                    for (int i = 0; i < writes; ++i) {
+                        const auto id = key(t, i);
+                        engine.put(id, id);
+                        if (engine.get(id) != id) ++errors;
+                        if (i % 3 == 0) engine.remove(id);
+                    }
+                } catch (...) {
+                    ++errors;
+                }
+            });
+        }
+        start = true;
+        start.notify_all();
+        for (int i = 0; i < 8; ++i) engine.flushMemTable();
+        writers.clear();
+        EXPECT_EQ(errors.load(), 0);
+        engine.flushMemTable();
+    }
+
+    ignis::LSMEngine reopened(testDir_, 0);
+    for (int t = 0; t < threads; ++t) {
+        for (int i = 0; i < writes; ++i) {
+            const auto id = key(t, i);
+            if (i % 3 == 0) EXPECT_FALSE(reopened.get(id).has_value()) << id;
+            else EXPECT_EQ(reopened.get(id), id);
+        }
+    }
 }

@@ -2,9 +2,13 @@
 
 #include <spdlog/spdlog.h>
 
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 // POSIX
@@ -90,8 +94,17 @@ void writeToFd(int fd, const void* data, size_t len) {
     size_t written = 0;
     while (written < len) {
         ssize_t n = ::write(fd, ptr + written, len - written);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) throw std::runtime_error("Manifest: write failed");
         written += static_cast<size_t>(n);
+    }
+}
+
+void syncFd(int fd, const char* description) {
+    int result;
+    do { result = ::fsync(fd); } while (result < 0 && errno == EINTR);
+    if (result < 0) {
+        throw std::runtime_error(std::string(description) + ": " + std::strerror(errno));
     }
 }
 
@@ -160,7 +173,7 @@ void Manifest::appendRecord(RecordType type, std::string_view filename) {
     writeLE(p, crcVal);
 
     writeToFd(fd_, buf.data(), buf.size());
-    ::fsync(fd_);
+    syncFd(fd_, "Manifest: file fsync failed");
 }
 
 // ══════════════════════════════════════════════
@@ -177,6 +190,36 @@ void Manifest::removeSSTable(std::string_view filename) {
     appendRecord(RecordType::REMOVE_SST, filename);
     active_.erase(std::string(filename));
     spdlog::debug("Manifest: REMOVE '{}'", filename);
+}
+
+void Manifest::replaceActiveSet(const std::set<std::string>& filenames) {
+    const auto parent = std::filesystem::path(path_).parent_path();
+    const std::string directory = parent.empty() ? "." : parent.string();
+    std::string temporary = path_ + ".tmp.XXXXXX";
+    const int tempFd = ::mkstemp(temporary.data());
+    if (tempFd < 0) {
+        throw std::runtime_error("Manifest: cannot create snapshot: " +
+                                 std::string(std::strerror(errno)));
+    }
+    ::close(tempFd);
+
+    try {
+        Manifest snapshot(temporary);
+        for (const auto& filename : filenames) snapshot.addSSTable(filename);
+        // An empty snapshot has no records to sync, but still needs a durable inode.
+        if (filenames.empty()) syncFd(snapshot.fd_, "Manifest: snapshot fsync failed");
+        if (::rename(temporary.c_str(), path_.c_str()) != 0) {
+            throw std::runtime_error("Manifest: cannot publish snapshot: " +
+                                     std::string(std::strerror(errno)));
+        }
+        // Keep the descriptor pointed at the new name, even if the directory sync fails.
+        std::swap(fd_, snapshot.fd_);
+        active_.swap(snapshot.active_);
+        fsyncDirectory(directory);
+    } catch (...) {
+        ::unlink(temporary.c_str());
+        throw;
+    }
 }
 
 // ══════════════════════════════════════════════
@@ -267,12 +310,17 @@ std::set<std::string> Manifest::replay(const std::string& path) {
 // ══════════════════════════════════════════════
 
 void Manifest::fsyncDirectory(const std::string& dirPath) {
-    int dirfd = ::open(dirPath.c_str(), O_RDONLY);
+    const int dirfd = ::open(dirPath.c_str(), O_RDONLY | O_DIRECTORY);
     if (dirfd < 0) {
-        spdlog::warn("Manifest: cannot open directory for fsync: {}", dirPath);
-        return;
+        throw std::runtime_error("Manifest: cannot open directory for fsync: " +
+                                 std::string(std::strerror(errno)));
     }
-    ::fsync(dirfd);
+    try {
+        syncFd(dirfd, "Manifest: directory fsync failed");
+    } catch (...) {
+        ::close(dirfd);
+        throw;
+    }
     ::close(dirfd);
 }
 

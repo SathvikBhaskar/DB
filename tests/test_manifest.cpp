@@ -279,3 +279,21 @@ TEST_F(ManifestTest, HighVolume) {
         EXPECT_TRUE(active.count(buf)) << "Active SSTable missing: " << buf;
     }
 }
+
+TEST_F(ManifestTest, SnapshotReplacesActiveSetAndLaterAppendsUseNewFile) {
+    const std::string path = testDir_ + "/MANIFEST";
+    ignis::Manifest manifest(path);
+    manifest.addSSTable("sst_000001.sst");
+    manifest.addSSTable("sst_000002.sst");
+
+    manifest.replaceActiveSet({"sst_000003.sst"});
+    const std::set<std::string> one{"sst_000003.sst"};
+    EXPECT_EQ(manifest.activeSet(), one);
+    EXPECT_EQ(ignis::Manifest::replay(path), one);
+
+    manifest.addSSTable("sst_000004.sst");
+    const std::set<std::string> two{"sst_000003.sst", "sst_000004.sst"};
+    EXPECT_EQ(ignis::Manifest::replay(path), two);
+    manifest.replaceActiveSet({});
+    EXPECT_TRUE(ignis::Manifest::replay(path).empty());
+}

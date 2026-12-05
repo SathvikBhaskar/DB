@@ -1,7 +1,11 @@
 #include <gtest/gtest.h>
 #include <spdlog/spdlog.h>
 
+#include <chrono>
 #include <filesystem>
+#include <future>
+#include <stdexcept>
+#include <unistd.h>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -377,5 +381,47 @@ TEST_F(WALTest, MultipleWriteSessionsReplayAll) {
         for (int i = 10; i < 20; ++i) {
             EXPECT_EQ(records[i].key, "session2_" + std::to_string(i));
         }
+    }
+}
+
+TEST_F(WALTest, SynchronousWriteReportsSyncErrorAndPoisonsWAL) {
+    ignis::WAL wal(walPath_, 0, [](int) { throw std::runtime_error("test sync failure"); });
+    EXPECT_THROW(wal.appendPut(1, "one", "value"), std::runtime_error);
+    EXPECT_THROW(wal.flush(), std::runtime_error);
+    EXPECT_THROW(wal.appendPut(2, "two", "value"), std::runtime_error);
+    EXPECT_THROW(wal.truncate(), std::runtime_error);
+}
+
+TEST_F(WALTest, FlushAndTruncateWaitForDequeuedBatch) {
+    using namespace std::chrono_literals;
+    for (bool truncate : {false, true}) {
+        std::promise<void> started;
+        auto syncing = started.get_future();
+        std::promise<void> resume;
+        auto gate = resume.get_future();
+        bool first = true;
+        ignis::WAL wal(walPath_ + std::to_string(truncate), 0, [&](int fd) {
+            if (first) {
+                first = false;
+                started.set_value();
+                gate.wait();
+            }
+            if (::fsync(fd) != 0) throw std::runtime_error("test fsync failed");
+        });
+        wal.appendAsync({1, ignis::LogRecordType::PUT, "key", "value"}, false);
+        syncing.wait();
+        std::promise<void> waiting;
+        auto waitingFuture = waiting.get_future();
+        auto maintenance = std::async(std::launch::async, [&] {
+            waiting.set_value();
+            if (truncate) wal.truncate();
+            else wal.flush();
+        });
+        waitingFuture.wait();
+        EXPECT_EQ(maintenance.wait_for(25ms), std::future_status::timeout);
+        resume.set_value();
+        maintenance.get();
+        EXPECT_EQ(wal.totalRecordsWritten(), 1U);
+        EXPECT_EQ(wal.fileSize() == 0, truncate);
     }
 }

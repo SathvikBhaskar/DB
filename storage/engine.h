@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -18,8 +19,8 @@ namespace ignis {
 // LSMEngine — Single-Node Durable KV Engine
 // ══════════════════════════════════════════════
 //
-// Write ordering invariant (NEVER VIOLATED):
-//   WAL append → fsync → MemTable insert
+// Synchronous puts publish to the memtable only after WAL fsync.
+// Async puts enqueue first; a successful return is not a durability guarantee.
 //
 // Read path:
 //   MemTable → SSTables (newest-first)
@@ -84,10 +85,14 @@ public:
     // ── Stats ──
 
     [[nodiscard]] uint64_t currentLSN() const { return nextLSN_.load(std::memory_order_relaxed); }
-    [[nodiscard]] size_t memtableSize() const { return memtable_.size(); }
-    [[nodiscard]] size_t sstableCount() const { return sstables_.size(); }
+    [[nodiscard]] size_t memtableSize() const;
+    [[nodiscard]] size_t sstableCount() const;
 
 private:
+    void requireUsable() const;
+    void flushMemTableLocked();
+    void compactLevel0Locked();
+
     // Check if memtable should be flushed
     void maybeFlush();
 
@@ -106,6 +111,9 @@ private:
     // Delete stray SSTable files not in the manifest active set
     void cleanStrayFiles();
 
+    // Serializes all calls on one instance, including maintenance and table reads.
+    mutable std::mutex mutex_;
+    bool maintenanceFailed_ = false;
     std::string dataDir_;
     WAL wal_;
     MemTable memtable_;
