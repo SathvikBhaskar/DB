@@ -386,3 +386,24 @@ TEST_F(SSTableTest, IncompleteTableIsRejectedWithoutCleanup) {
     EXPECT_THROW(ignis::LSMEngine engine(testDir_), std::runtime_error);
     EXPECT_TRUE(fs::exists(table));
 }
+
+TEST_F(SSTableTest, BuilderRejectsInvalidOrderingAndWritesAfterFinish) {
+    const auto table = (fs::path(testDir_) / "builder.sst").string();
+    {
+        ignis::SSTableBuilder builder(table, 2);
+        builder.add("b", "one", 1, false);
+        EXPECT_THROW(builder.add("a", "wrong order", 2, false), std::invalid_argument);
+        EXPECT_THROW(builder.add("b", "duplicate", 3, false), std::invalid_argument);
+        builder.add("c", "two", 4, false);
+        builder.finish();
+        EXPECT_THROW(builder.add("d", "too late", 5, false), std::logic_error);
+    }
+    ignis::SSTableReader reader(table);
+    ASSERT_EQ(reader.entryCount(), 2U);
+    const auto first = reader.get("b");
+    const auto second = reader.get("c");
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    EXPECT_EQ(first->value, "one");
+    EXPECT_EQ(second->value, "two");
+}

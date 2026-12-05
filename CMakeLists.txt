@@ -32,16 +32,17 @@ find_package(Threads REQUIRED)
 find_package(spdlog REQUIRED)
 find_package(fmt REQUIRED)
 
-# GoogleTest
-enable_testing()
-find_package(GTest REQUIRED)
+include(CTest)
 
 # ──────────────────────────────────────────────
 # Sub-directories
 # ──────────────────────────────────────────────
 add_subdirectory(wal)
 add_subdirectory(storage)
-add_subdirectory(tests)
+if(BUILD_TESTING)
+    find_package(GTest REQUIRED)
+    add_subdirectory(tests)
+endif()
 
 # Minimal command-line example for exercising the embedded engine.
 add_executable(ignis cli/main.cpp)

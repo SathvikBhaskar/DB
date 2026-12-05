@@ -1,49 +1,62 @@
-# Ignis KV Store
+# Ignis
 
-Ignis is an embedded key-value store written in C++20. It implements a small log-structured merge (LSM) engine for studying writes, compaction, and recovery.
+**An embedded key-value storage engine in C++20.** Ignis implements the core of a
+log-structured merge (LSM) store: a checksummed write-ahead log (WAL), a skip-list
+memtable, sorted disk tables with Bloom filters, and compaction.
 
-- Writes go into a write-ahead log and a skip-list memtable.
-- Reads check the memtable before looking through sorted on-disk tables. Bloom filters help skip tables that do not contain the key.
-- Level-0 compaction merges tables and removes older versions. The manifest records active tables, and reopening the store replays the log.
+The interesting problem is not storing a key. It is making sure the **latest
+value or deletion survives reopening**, even when a write or checkpoint was
+interrupted.
 
-## Build on Linux or WSL
+[Run the demo](#run-the-demo) · [Read the architecture](docs/architecture.md) · [Linux CI](https://github.com/SathvikBhaskar/DB/actions/workflows/linux.yml)
 
-Use a C++20 compiler and CMake 3.20 or later. On Ubuntu or Debian:
+## Run the demo
 
-```sh
-sudo apt-get install build-essential cmake libfmt-dev libspdlog-dev libgtest-dev
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+Build on Linux or WSL using a C++20 compiler and CMake 3.20 or later. For a WSL
+demo, use the Linux filesystem rather than a Windows-mounted folder.
+
+```bash
+sudo apt-get update
+sudo apt-get install -y build-essential cmake libfmt-dev libspdlog-dev
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
 cmake --build build --parallel
-ctest --test-dir build --output-on-failure
+bash scripts/demo.sh
 ```
 
-## Try the CLI
+The script uses a disposable data directory and opens it in a new process for
+each command. It verifies three outcomes:
 
-Each invocation opens the same local store. The example writes a key, flushes it to
-disk, reads it back after reopening, and removes it.
-
-```sh
-data="$(mktemp -d)"
-./build/ignis "$data" put planet Saturn
-./build/ignis "$data" flush
-./build/ignis "$data" get planet  # prints Saturn
-./build/ignis "$data" delete planet
-./build/ignis "$data" get planet  # reports a missing key and exits 2
+```text
+Reopened from the write log: Saturn
+Reopened after flushing an overwrite: Jupiter
+Reopened after deletion: key not found
 ```
 
-## Scope
+Use `./build/ignis --help` for the individual commands.
 
-This is a single-node prototype. It has no network API, replication, or standalone server. The data-directory lock rejects a second opener on local Linux filesystems. Calls
-on one engine instance are serialized.
+## What the code demonstrates
 
-Synchronous writes wait for a successful WAL sync. Asynchronous calls return once
-enqueued and can lose recent writes after an interruption. The concurrent batch-window
-measurements exercise the WAL directly, not end-to-end engine throughput.
-Compaction replaces the active-table manifest in one filesystem rename before deleting
-old tables. These checks cover the supported local Linux/WSL setup, not power-loss
-certification. Keys are limited to 64 KiB and values to 64 MiB, checked before
-writes enter the log. Startup repairs an incomplete final WAL record, but
-rejects a corrupt complete record, untrusted manifest, or invalid active table
-rather than opening a partial store. Keep a separate backup of data; the
-SSTable format validates structure, not every byte of every value. Do not use
-this prototype for production data.
+| Design choice | Implementation |
+| --- | --- |
+| Acknowledge synchronous writes after the WAL has synced | [WAL writer and recovery](wal/wal.cpp) |
+| Publish the full table set before removing old files | [Flush and compaction](storage/engine.cpp), [manifest replacement](storage/manifest.cpp) |
+| Keep the log from growing indefinitely when the same keys are overwritten | [WAL-based checkpoint trigger](storage/engine.cpp) |
+| Reject an unsafe reopen rather than serve incomplete data | [Directory locking and startup](storage/engine.cpp), [table validation](storage/sstable.cpp) |
+
+## Verify the implementation
+
+```bash
+sudo apt-get install -y libgtest-dev
+cmake -S . -B build-test -DCMAKE_BUILD_TYPE=Release
+cmake --build build-test --parallel
+ctest --test-dir build-test --output-on-failure --timeout 300
+```
+
+The test suites cover data structures, concurrent callers, write errors,
+compaction, and recovery after process interruptions. CI runs the C++ suites
+and the same CLI script shown above. The WAL benchmarks are not end-to-end
+database benchmarks: an asynchronous write and a synchronous write do not
+offer the same durability.
+
+**Scope:** A single-node learning project, not a distributed database or a
+production storage engine. It does not claim power-loss certification.

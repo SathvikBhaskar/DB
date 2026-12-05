@@ -27,7 +27,7 @@ namespace ignis {
 //   Stop at first match. Tombstone → nullopt.
 //
 // Flush trigger:
-//   When MemTable exceeds MEMTABLE_FLUSH_THRESHOLD
+//   When live memory or uncheckpointed WAL bytes reach a threshold.
 //
 // Compaction trigger:
 //   When L0 SSTable count exceeds L0_COMPACTION_THRESHOLD.
@@ -41,6 +41,7 @@ namespace ignis {
 
 // 4MB default flush threshold
 static constexpr size_t MEMTABLE_FLUSH_THRESHOLD = 4 * 1024 * 1024;
+static constexpr size_t WAL_CHECKPOINT_THRESHOLD = 16 * 1024 * 1024;
 
 // Trigger L0 compaction when this many SSTables accumulate
 static constexpr size_t L0_COMPACTION_THRESHOLD = 4;
@@ -116,6 +117,7 @@ private:
     std::unique_ptr<DirectoryLock> directoryLock_;
     WAL wal_;
     MemTable memtable_;
+    size_t uncheckpointedWalBytes_ = 0;  // Includes queued asynchronous records.
     std::atomic<uint64_t> nextLSN_{1};
 
     // Manifest — authoritative SSTable metadata

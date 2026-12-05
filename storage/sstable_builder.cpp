@@ -50,7 +50,12 @@ SSTableBuilder::SSTableBuilder(const std::string& path, uint64_t expectedEntries
 
     // Write placeholder header (v2: 40 bytes)
     uint8_t zeros[kSSTableHeaderSize] = {};
-    writeToFd(fd_, zeros, kSSTableHeaderSize);
+    try {
+        writeToFd(fd_, zeros, kSSTableHeaderSize);
+    } catch (...) {
+        ::close(fd_);
+        throw;
+    }
     currentOffset_ = kSSTableHeaderSize;
 }
 
@@ -64,6 +69,11 @@ SSTableBuilder::~SSTableBuilder() {
 
 void SSTableBuilder::add(std::string_view key, std::string_view value,
                           uint64_t lsn, bool tombstone) {
+    if (finished_) throw std::logic_error("SSTableBuilder: table is already finished");
+    if (!index_.empty() && index_.back().key >= key) {
+        throw std::invalid_argument("SSTableBuilder: keys must be unique and ascending");
+    }
+
     // Record offset for index
     index_.push_back({std::string(key), currentOffset_});
 

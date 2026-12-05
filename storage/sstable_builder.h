@@ -35,7 +35,7 @@ public:
     SSTableBuilder(const SSTableBuilder&) = delete;
     SSTableBuilder& operator=(const SSTableBuilder&) = delete;
 
-    // Add an entry in sorted key order
+    // Add an entry in strictly ascending key order, before finish().
     void add(std::string_view key, std::string_view value, uint64_t lsn, bool tombstone);
 
     // Finalize: write index, bloom block, header, fsync

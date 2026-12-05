@@ -24,13 +24,4 @@ jobs:
       - name: Test
         run: ctest --test-dir build --output-on-failure --timeout 300 --parallel 2
       - name: Exercise the CLI
-        run: |
-          data="$(mktemp -d)"
-          trap 'rm -rf "$data"' EXIT
-          ./build/ignis "$data" put planet Saturn
-          ./build/ignis "$data" flush
-          test "$(./build/ignis "$data" get planet)" = Saturn
-          ./build/ignis "$data" delete planet
-          code=0
-          ./build/ignis "$data" get planet || code=$?
-          test "$code" -eq 2
+        run: bash scripts/demo.sh ./build/ignis

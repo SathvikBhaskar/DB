@@ -104,6 +104,7 @@ void LSMEngine::put(std::string_view key, std::string_view value, bool sync) {
     rec.key = std::string(key);
     rec.value = std::string(value);
     wal_.appendAsync(rec, sync);
+    uncheckpointedWalBytes_ += kWALHeaderSize + kWALCRCSize + rec.key.size() + rec.value.size();
 
     memtable_.put(key, value, lsn);
     maybeFlush();
@@ -120,6 +121,7 @@ void LSMEngine::remove(std::string_view key, bool sync) {
     rec.key = std::string(key);
     rec.value.clear();
     wal_.appendAsync(rec, sync);
+    uncheckpointedWalBytes_ += kWALHeaderSize + kWALCRCSize + rec.key.size() + rec.value.size();
 
     memtable_.remove(key, lsn);
     maybeFlush();
@@ -156,7 +158,8 @@ std::optional<std::string> LSMEngine::get(std::string_view key) const {
 // ══════════════════════════════════════════════
 
 void LSMEngine::maybeFlush() {
-    if (memtable_.approximateMemoryUsage() >= MEMTABLE_FLUSH_THRESHOLD) {
+    if (memtable_.approximateMemoryUsage() >= MEMTABLE_FLUSH_THRESHOLD ||
+        uncheckpointedWalBytes_ >= WAL_CHECKPOINT_THRESHOLD) {
         flushMemTableLocked();
     }
 }
@@ -221,6 +224,7 @@ void LSMEngine::flushMemTableLocked() try {
     // ── Step 5: Clear MemTable + truncate WAL ──
     memtable_.clear();
     wal_.truncate();
+    uncheckpointedWalBytes_ = 0;
 
     spdlog::info("LSMEngine: flush complete — now {} SSTables", sstables_.size());
 
@@ -493,6 +497,7 @@ void LSMEngine::recover() {
         }
     });
 
+    uncheckpointedWalBytes_ = wal_.fileSize();
     spdlog::info("LSMEngine: recovery complete — {} records replayed, nextLSN={}",
                  count, nextLSN_.load());
 }

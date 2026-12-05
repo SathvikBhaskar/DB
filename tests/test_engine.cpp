@@ -495,3 +495,18 @@ TEST_F(EngineTest, MissingActiveTableDoesNotOpenPartialDatabase) {
     ignis::LSMEngine reopened(testDir_, 0);
     EXPECT_EQ(reopened.get("saved"), "value");
 }
+
+TEST_F(EngineTest, OverwritesCheckpointTheWALAndReopenAtLatestValue) {
+    const auto walPath = fs::path(testDir_) / "wal.log";
+    const std::string chunk(4096, 'a');
+    const auto writes = ignis::WAL_CHECKPOINT_THRESHOLD / chunk.size() + 20;
+    {
+        ignis::LSMEngine engine(testDir_, 0);
+        for (size_t i = 0; i < writes; ++i) engine.put("same-key", chunk, false);
+        EXPECT_GE(engine.sstableCount(), 1U);
+        engine.put("same-key", "latest");
+    }
+    EXPECT_LT(fs::file_size(walPath), ignis::WAL_CHECKPOINT_THRESHOLD);
+    ignis::LSMEngine reopened(testDir_, 0);
+    EXPECT_EQ(reopened.get("same-key"), "latest");
+}
