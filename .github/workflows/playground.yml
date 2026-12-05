@@ -21,7 +21,7 @@ jobs:
         env:
           IGNIS_PLAYGROUND_URL: http://127.0.0.1:18080
         run: |
-          curl --fail --silent --show-error --retry 15 --retry-connrefused "${IGNIS_PLAYGROUND_URL}/healthz"
+          curl --fail --silent --show-error --connect-timeout 2 --max-time 4 --retry 10 --retry-delay 1 --retry-all-errors "${IGNIS_PLAYGROUND_URL}/healthz"
           python3 playground/smoke_test.py -v
       - name: Print server logs on failure
         if: failure()
